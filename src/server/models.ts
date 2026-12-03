@@ -45,17 +45,29 @@ export function parseAgyModelsOutput(output: string): AntigravityModelDefinition
   const seen = new Set<string>();
   for (const line of trimmed.split(/\r?\n/)) {
     const clean = line.trim();
-    if (!clean || clean.startsWith("#") || clean.startsWith("-") || clean.startsWith("ID")) {
+    if (
+      !clean ||
+      clean.startsWith("#") ||
+      clean.startsWith("-") ||
+      clean.startsWith("ID") ||
+      /^fetching\s+/i.test(clean)
+    ) {
       continue;
     }
-    const match = clean.match(/^([a-zA-Z0-9._:/-]+)(?:\s{2,}|\s+-\s+|\s+\|\s+)(.+)$/);
-    const id = match ? match[1].trim() : clean.split(/\s+/)[0];
-    if (!id || seen.has(id) || id.length < 3) continue;
+    const tabParts = clean.split("\t").map((p) => p.trim()).filter(Boolean);
+    let id = "";
+    let label = "";
+    if (tabParts.length >= 2) {
+      id = tabParts[0];
+      label = tabParts[1];
+    } else {
+      const match = clean.match(/^([a-zA-Z0-9._:/-]+)(?:\s{2,}|\s+-\s+|\s+\|\s+)(.+)$/);
+      id = match ? match[1].trim() : "";
+      label = match ? match[2].trim() : "";
+    }
+    if (!id || seen.has(id) || id.length < 3 || /\s/.test(id)) continue;
     seen.add(id);
-    models.push({
-      id,
-      label: match ? match[2].trim() : id,
-    });
+    models.push({ id, label: label || id });
   }
   return models;
 }
@@ -82,7 +94,7 @@ export async function discoverModels(
   }
 
   try {
-    const { stdout } = await pexecFile(agyBin, ["models", "list"], {
+    const { stdout } = await pexecFile(agyBin, ["models"], {
       env: { ...process.env, HOME: homeDir, NO_BROWSER: "1" },
       timeout: 15_000,
     });

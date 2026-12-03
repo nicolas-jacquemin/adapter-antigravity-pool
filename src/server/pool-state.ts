@@ -43,7 +43,7 @@ export interface PoolState {
 export const DEFAULT_POOL_DIR =
   process.env.ANTIGRAVITY_POOL_DIR || "/app/data/antigravity-accounts";
 export const LEGACY_GEMINI_AUTH_DIR =
-  process.env.ANTIGRAVITY_LEGACY_AUTH_DIR || "/app/data/gemini-auth";
+  process.env.ANTIGRAVITY_LEGACY_AUTH_DIR || "/app/data/home/gemini";
 export const DEFAULT_AGY_BIN =
   process.env.ANTIGRAVITY_CLI_BIN || "/paperclip/.local/bin/agy";
 export const QUOTA_STALE_MS = 3 * 60 * 1000; // 3 minutes
@@ -53,17 +53,15 @@ export function getPoolStatePath(poolDir = DEFAULT_POOL_DIR): string {
 }
 
 /**
- * Maps a model identifier to its quota group: "Pro/Hydrogen", "Flash", or "Claude".
+ * Maps a model identifier to its `agy usage` quota group:
+ * "Claude and GPT models" or "Gemini Models".
  */
 export function mapModelToGroup(model?: string | null): string {
   const m = (model ?? "").toLowerCase().trim();
   if (m.includes("claude") || m.includes("sonnet") || m.includes("opus") || m.includes("gpt")) {
-    return "Claude";
+    return "Claude and GPT models";
   }
-  if (m.includes("flash") || m.includes("lite")) {
-    return "Flash";
-  }
-  return "Pro/Hydrogen";
+  return "Gemini Models";
 }
 
 export function getThresholdForGroup(account: PoolAccount, group: string): number {
@@ -95,6 +93,19 @@ export async function ensurePoolStateInitialized(
   legacyAuthDir = LEGACY_GEMINI_AUTH_DIR,
 ): Promise<PoolState> {
   const statePath = getPoolStatePath(poolDir);
+  const defaultHome = path.join(poolDir, "default");
+  const defaultGeminiDir = path.join(defaultHome, ".gemini");
+  await fs.mkdir(defaultHome, { recursive: true });
+
+  // Migrate legacy auth (/app/data/home/gemini -> default/.gemini) if missing
+  if (!fsSync.existsSync(defaultGeminiDir) && fsSync.existsSync(legacyAuthDir)) {
+    try {
+      await fs.cp(legacyAuthDir, defaultGeminiDir, { recursive: true, force: false });
+    } catch {
+      // Best-effort migration
+    }
+  }
+
   try {
     const raw = await fs.readFile(statePath, "utf8");
     const parsed = JSON.parse(raw) as PoolState;
@@ -103,21 +114,6 @@ export async function ensurePoolStateInitialized(
     }
   } catch {
     // Initialize below
-  }
-
-  const defaultHome = path.join(poolDir, "default");
-  await fs.mkdir(defaultHome, { recursive: true });
-
-  // Migrate legacy auth if it exists and defaultHome is empty
-  if (fsSync.existsSync(legacyAuthDir)) {
-    try {
-      const entries = await fs.readdir(legacyAuthDir);
-      if (entries.length > 0) {
-        await fs.cp(legacyAuthDir, defaultHome, { recursive: true, force: false });
-      }
-    } catch {
-      // Best-effort migration
-    }
   }
 
   const initialState: PoolState = {
@@ -147,53 +143,33 @@ export async function readPoolState(poolDir = DEFAULT_POOL_DIR): Promise<PoolSta
 }
 
 /**
- * Parses `agy quota` CLI output into structured PoolQuotaEntry[].
- * Handles table/line formats like:
- *   Pro/Hydrogen (gemini-4-pro, ...): 88% remaining (resets at 2026-12-03T18:00:00Z / in 3h 12m)
+ * Parses `agy usage` TSV output:
+ *   Gemini Models\tWeekly Limit Remaining\t94%\t2026-12-10T12:38:50Z
+ *   Gemini Models\tFive Hour Limit Remaining\t84%\t2026-12-03T17:38:50Z
  */
 export function parseAgyQuotaOutput(output: string): PoolQuotaEntry[] {
   const entries: PoolQuotaEntry[] = [];
   const lines = output.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 
   for (const line of lines) {
-    const pctMatch = line.match(/(\d{1,3}(?:\.\d+)?)\s*%/);
-    if (!pctMatch) continue;
-
-    const remainingPercent = Math.max(0, Math.min(100, Math.round(Number(pctMatch[1]))));
-    const lower = line.toLowerCase();
-
-    let group = "Pro/Hydrogen";
-    if (lower.includes("claude") || lower.includes("sonnet") || lower.includes("opus")) {
-      group = "Claude";
-    } else if (lower.includes("flash") || lower.includes("lite")) {
-      group = "Flash";
-    } else if (lower.includes("pro") || lower.includes("hydrogen") || lower.includes("argon")) {
-      group = "Pro/Hydrogen";
-    } else {
-      continue;
-    }
-
-    let resetAt: string | null = null;
-    const isoMatch = line.match(/(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)/);
-    if (isoMatch) {
-      resetAt = isoMatch[1];
-    } else {
-      const relMatch = line.match(/in\s+(?:(\d+)h\s*)?(?:(\d+)m)?/i);
-      if (relMatch && (relMatch[1] || relMatch[2])) {
-        const hours = Number(relMatch[1] || 0);
-        const mins = Number(relMatch[2] || 0);
-        resetAt = new Date(Date.now() + (hours * 60 + mins) * 60 * 1000).toISOString();
-      }
-    }
-
-    const existing = entries.find((e) => e.group === group);
-    if (existing) {
-      existing.remainingPercent = Math.min(existing.remainingPercent, remainingPercent);
-      if (!existing.resetAt && resetAt) existing.resetAt = resetAt;
-    } else {
+    const cols = line.split("\t").map((c) => c.trim());
+    if (cols.length >= 3) {
+      const [rawGroup, windowLabel, pctStr, rawReset] = cols;
+      const pctMatch = pctStr.match(/(\d{1,3}(?:\.\d+)?)\s*%/);
+      if (!pctMatch) continue;
+      const remainingPercent = Math.max(0, Math.min(100, Math.round(Number(pctMatch[1]))));
+      const resetAt =
+        rawReset && rawReset !== "1970-01-01T00:00:00Z" && /^\d{4}-\d{2}-\d{2}T/.test(rawReset)
+          ? rawReset
+          : null;
+      const shortWindow = /five\s*hour/i.test(windowLabel)
+        ? "5h"
+        : /weekly/i.test(windowLabel)
+          ? "Weekly"
+          : windowLabel;
       entries.push({
-        group,
-        models: [],
+        group: `${rawGroup} (${shortWindow})`,
+        models: [rawGroup],
         remainingPercent,
         resetAt,
       });
@@ -204,14 +180,14 @@ export function parseAgyQuotaOutput(output: string): PoolQuotaEntry[] {
 }
 
 /**
- * Executes `HOME=<homeDir> agy quota` and updates the account's quota entries.
+ * Executes `HOME=<homeDir> agy usage` and updates the account's quota entries.
  */
 export async function refreshAccountQuota(
   account: PoolAccount,
   agyBin = DEFAULT_AGY_BIN,
 ): Promise<PoolAccount> {
   try {
-    const { stdout, stderr } = await pexecFile(agyBin, ["quota"], {
+    const { stdout, stderr } = await pexecFile(agyBin, ["usage"], {
       env: { ...process.env, HOME: account.homeDir, NO_BROWSER: "1" },
       timeout: 15_000,
     });
@@ -254,8 +230,11 @@ export interface PoolSelectionResult {
 }
 
 function getRemainingForGroup(account: PoolAccount, group: string): number | null {
-  const entry = account.quotas.find((q) => q.group === group);
-  return entry ? entry.remainingPercent : null;
+  const matching = account.quotas.filter(
+    (q) => q.group === group || q.group.startsWith(`${group} (`) || q.models.includes(group),
+  );
+  if (matching.length === 0) return null;
+  return Math.min(...matching.map((q) => q.remainingPercent));
 }
 
 function isCooldownActive(account: PoolAccount, nowMs: number): boolean {
