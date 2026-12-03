@@ -192,7 +192,7 @@ export async function refreshAccountQuota(
       timeout: 15_000,
     });
     const combined = `${stdout}\n${stderr}`;
-    if (/auth|login|unauthenticated|not logged in/i.test(combined)) {
+    if (/please sign in|auth|login|unauthenticated|not logged in|invalid_grant|expired/i.test(combined)) {
       return {
         ...account,
         status: "auth_required",
@@ -207,8 +207,9 @@ export async function refreshAccountQuota(
       status: account.status === "auth_required" ? "standby" : account.status,
     };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (/auth|login|unauthenticated/i.test(msg)) {
+    const errObj = err as { message?: string; stdout?: string; stderr?: string };
+    const msg = `${errObj?.message ?? String(err)}\n${errObj?.stdout ?? ""}\n${errObj?.stderr ?? ""}`;
+    if (/please sign in|auth|login|unauthenticated|invalid_grant|expired/i.test(msg)) {
       return {
         ...account,
         status: "auth_required",
