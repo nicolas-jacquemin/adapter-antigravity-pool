@@ -7,6 +7,23 @@
  */
 
 export { execute } from "./execute.js";
+export { discoverModels, parseAgyModelsOutput } from "./models.js";
+export {
+  readPoolState,
+  writePoolStateAtomic,
+  ensurePoolStateInitialized,
+  selectAccountForRun,
+  refreshAccountQuota,
+  markAccountCooldown,
+  mapModelToGroup,
+  parseAgyQuotaOutput,
+  getThresholdForGroup,
+  type PoolState,
+  type PoolAccount,
+  type PoolQuotaEntry,
+  type PoolAccountStatus,
+  type PoolSelectionResult,
+} from "./pool-state.js";
 export { createUsageCheckpointLog, type UsageCheckpointLog } from "./usage-checkpoint.js";
 export { getConfigSchema } from "./config-schema.js";
 export { listAntigravitySkills, syncAntigravitySkills, resolveAntigravityDesiredSkillNames } from "./skills.js";

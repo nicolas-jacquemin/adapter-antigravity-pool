@@ -7,7 +7,7 @@
  */
 
 import { type ServerAdapterModule } from "@paperclipai/adapter-utils";
-import { execute, testEnvironment } from "./server/index.js";
+import { execute, testEnvironment, discoverModels } from "./server/index.js";
 import {
   DEFAULT_ANTIGRAVITY_LOCAL_MODEL,
   DEFAULT_LEADERSHIP_ARGON_MODEL,
@@ -61,20 +61,25 @@ export function resolveAntigravityModel(
 /** Supported modern models list exposed to Paperclip web console. */
 export const models: AntigravityModelDefinition[] = [
   { id: "inherit", label: "Auto (Inherit)" },
+  { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+  { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)" },
+  { id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)" },
+  { id: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)" },
+  { id: "gemini-4-carbon-medium", label: "Gemini 4 Carbon (Medium)" },
+  { id: "gemini-4-carbon-low", label: "Gemini 4 Carbon (Low)" },
+  { id: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)" },
+  { id: "gemini-4-hydrogen-medium", label: "Gemini 4 Hydrogen (Medium)" },
+  { id: "gemini-4-hydrogen-low", label: "Gemini 4 Hydrogen (Low)" },
+  { id: "gemini-4-argon-high", label: "Gemini 4 Argon (High)" },
+  { id: "gemini-4-argon-medium", label: "Gemini 4 Argon (Medium)" },
+  { id: "gemini-4-argon-low", label: "Gemini 4 Argon (Low)" },
   { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" },
   { id: "claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)" },
   { id: "claude-opus-5-5-low", label: "Claude Opus 5.5 (Low)" },
   { id: "claude-sonnet-5-5-high", label: "Claude Sonnet 5.5 (High)" },
   { id: "claude-sonnet-5-5-medium", label: "Claude Sonnet 5.5 (Medium)" },
   { id: "claude-sonnet-5-5-low", label: "Claude Sonnet 5.5 (Low)" },
-  { id: "gemini-4-argon-high", label: "Gemini 4 Argon (High)" },
-  { id: "gemini-4-argon-medium", label: "Gemini 4 Argon (Medium)" },
-  { id: "gemini-4-argon-low", label: "Gemini 4 Argon (Low)" },
-  { id: "gemini-3.1-pro-high", label: "Gemini 3.1 Pro (High)" },
-  { id: "gemini-3.8-flash-high", label: "Gemini 3.8 Flash (High)" },
-  { id: "gemini-3.8-flash-medium", label: "Gemini 3.8 Flash (Medium)" },
-  { id: "gemini-3.8-flash-low", label: "Gemini 3.8 Flash (Low)" },
-  { id: "gpt-oss-120b-medium", label: "GPT-OSS 120B (Medium)" },
+  { id: "orchestrator", label: "Orchestrator (Gemini 4 Neon High)" },
 ];
 
 /** Preconfigured cost and capability model profiles. */
@@ -147,6 +152,7 @@ export function createServerAdapter(): ServerAdapterModule {
     execute,
     testEnvironment,
     models,
+    listModels: () => discoverModels(models),
     supportsLocalAgentJwt: true,
     supportsInstructionsBundle: true,
     instructionsPathKey: "instructionsFilePath",

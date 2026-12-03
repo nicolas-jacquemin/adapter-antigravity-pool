@@ -76,6 +76,7 @@ import {
   type AntigravityExecutionCandidate,
 } from "./quota.js";
 import { resolveAntigravitySkillsHome } from "./skills.js";
+import { selectAccountForRun, markAccountCooldown } from "./pool-state.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ANTIGRAVITY_TERMINAL_RESULT_GRACE_MS = 1_000;
@@ -231,6 +232,23 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const dangerouslySkipPermissions = asBoolean(config.dangerouslySkipPermissions, true);
   const explicitAccountProfile = asString(config.accountProfile, "").trim();
 
+  const poolSelection = await selectAccountForRun(model, command);
+  if (!poolSelection.ok) {
+    const reason = poolSelection.reason || "Adapter antigravity_local is unavailable";
+    await onLog("stderr", `[antigravity-pool] ${reason}\n`);
+    return {
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      errorMessage: reason,
+      errorCode: poolSelection.paused ? "adapter_paused" : "quota_threshold_reached",
+    };
+  }
+  if (poolSelection.failoverLog) {
+    await onLog("stdout", `[antigravity-pool] ${poolSelection.failoverLog}\n`);
+  }
+  const selectedPoolAccount = poolSelection.selectedAccount;
+
   const timeoutSec = resolveAdapterExecutionTargetTimeoutSec(
     executionTarget,
     asNumber(config.timeoutSec, 0),
@@ -270,6 +288,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const baseEnv: Record<string, string> = {
     ...buildPaperclipEnv(agent),
     ...buildRuntimeToolsEnv(ctx.runtimeTools),
+    ...(selectedPoolAccount ? { HOME: selectedPoolAccount.homeDir } : {}),
   };
   baseEnv.PAPERCLIP_RUN_ID = runId;
 

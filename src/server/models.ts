@@ -1,0 +1,99 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import type { AntigravityModelDefinition } from "../types.js";
+import { DEFAULT_AGY_BIN, readPoolState } from "./pool-state.js";
+
+const pexecFile = promisify(execFile);
+
+const CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+let cachedModels: { items: AntigravityModelDefinition[]; at: number } | null = null;
+
+/**
+ * Parses `agy models` CLI output into AntigravityModelDefinition[].
+ * Supports JSON output or line-based output (e.g. "gemini-4-hydrogen-high  Gemini 4 Hydrogen (High)").
+ */
+export function parseAgyModelsOutput(output: string): AntigravityModelDefinition[] {
+  const trimmed = output.trim();
+  if (!trimmed) return [];
+
+  if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      const arr = Array.isArray(parsed)
+        ? parsed
+        : (parsed as { models?: unknown[] }).models;
+      if (Array.isArray(arr)) {
+        return arr
+          .map((item) => {
+            if (typeof item === "string") return { id: item, label: item };
+            if (item && typeof item === "object") {
+              const obj = item as Record<string, unknown>;
+              const id = String(obj.id ?? obj.name ?? obj.model ?? "").trim();
+              if (!id) return null;
+              return { id, label: String(obj.label ?? obj.displayName ?? id) };
+            }
+            return null;
+          })
+          .filter((m): m is AntigravityModelDefinition => m !== null);
+      }
+    } catch {
+      // Fall through to line-based parsing
+    }
+  }
+
+  const models: AntigravityModelDefinition[] = [];
+  const seen = new Set<string>();
+  for (const line of trimmed.split(/\r?\n/)) {
+    const clean = line.trim();
+    if (!clean || clean.startsWith("#") || clean.startsWith("-") || clean.startsWith("ID")) {
+      continue;
+    }
+    const match = clean.match(/^([a-zA-Z0-9._:/-]+)(?:\s{2,}|\s+-\s+|\s+\|\s+)(.+)$/);
+    const id = match ? match[1].trim() : clean.split(/\s+/)[0];
+    if (!id || seen.has(id) || id.length < 3) continue;
+    seen.add(id);
+    models.push({
+      id,
+      label: match ? match[2].trim() : id,
+    });
+  }
+  return models;
+}
+
+/**
+ * Dynamically discovers available models from the installed `agy` CLI
+ * using the active pool account's HOME directory, with a 5-minute cache.
+ */
+export async function discoverModels(
+  fallbackModels: AntigravityModelDefinition[] = [],
+  agyBin = DEFAULT_AGY_BIN,
+): Promise<AntigravityModelDefinition[]> {
+  if (cachedModels && Date.now() - cachedModels.at < CACHE_TTL_MS) {
+    return cachedModels.items;
+  }
+
+  let homeDir = process.env.HOME || "/paperclip";
+  try {
+    const state = await readPoolState();
+    const active = state.accounts.find((a) => a.id === state.activeAccountId) ?? state.accounts[0];
+    if (active?.homeDir) homeDir = active.homeDir;
+  } catch {
+    // Use default HOME
+  }
+
+  try {
+    const { stdout } = await pexecFile(agyBin, ["models", "list"], {
+      env: { ...process.env, HOME: homeDir, NO_BROWSER: "1" },
+      timeout: 15_000,
+    });
+    const discovered = parseAgyModelsOutput(stdout);
+    if (discovered.length > 0) {
+      cachedModels = { items: discovered, at: Date.now() };
+      return discovered;
+    }
+  } catch {
+    // Fallback to static models if `agy models` is unavailable
+  }
+
+  return fallbackModels;
+}
