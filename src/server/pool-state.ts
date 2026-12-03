@@ -38,6 +38,12 @@ export interface PoolState {
   activeAccountId: string;
   accounts: PoolAccount[];
   lastRunAt?: string | null;
+  lastRun?: {
+    accountId: string;
+    group: string;
+    model: string | null;
+    startedAt: string;
+  } | null;
 }
 
 export const DEFAULT_POOL_DIR =
@@ -326,7 +332,14 @@ export async function selectAccountForRun(
         failoverLog = `Switching from ${previousActive.id} (${prevRem ?? "?"}% <= ${prevThresh}% threshold on ${group}) to ${acc.id} (${remaining ?? "?"}%)`;
       }
       state.activeAccountId = acc.id;
-      state.lastRunAt = new Date().toISOString();
+      const startedAt = new Date().toISOString();
+      state.lastRunAt = startedAt;
+      state.lastRun = {
+        accountId: acc.id,
+        group,
+        model: model ?? null,
+        startedAt,
+      };
       await writePoolStateAtomic(state, poolDir);
       return {
         ok: true,
