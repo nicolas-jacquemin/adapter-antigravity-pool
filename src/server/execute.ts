@@ -52,7 +52,11 @@ import {
   resolveAdapterExecutionTargetTimeoutSec,
   readAdapterExecutionTarget,
 } from "@paperclipai/adapter-utils/execution-target";
-import { DEFAULT_ANTIGRAVITY_LOCAL_MODEL, resolveAntigravityModel } from "../index.js";
+import {
+  DEFAULT_ANTIGRAVITY_LOCAL_MODEL,
+  DEFAULT_LEADERSHIP_ARGON_MODEL,
+  resolveAntigravityModel,
+} from "../index.js";
 import {
   parseAntigravityStreamJson,
   createAntigravityStreamParser,
@@ -64,19 +68,21 @@ import {
 } from "./parse.js";
 import {
   recordAntigravityRunUsage,
-  setAntigravityCooldown,
-  selectAntigravityExecutionPlan,
   classifyAntigravityModelFamily,
   isAgentLeadershipRole,
   readCompanyPoolRuntimeConfig,
-  updateCompanyActivePoolAccount,
   prepareAntigravityAccountProfileHome,
-  getAntigravityProfileHome,
-  getAntigravityAccountCredentialsSync,
   type AntigravityExecutionCandidate,
 } from "./quota.js";
 import { resolveAntigravitySkillsHome } from "./skills.js";
-import { selectAccountForRun, markAccountCooldown } from "./pool-state.js";
+import {
+  DEFAULT_POOL_DIR,
+  assertAccountHomeIsIsolated,
+  assertSafePoolId,
+  selectAccountForRun,
+  markAccountCooldown,
+  type PoolAccount,
+} from "./pool-state.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ANTIGRAVITY_TERMINAL_RESULT_GRACE_MS = 1_000;
@@ -232,7 +238,27 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const dangerouslySkipPermissions = asBoolean(config.dangerouslySkipPermissions, true);
   const explicitAccountProfile = asString(config.accountProfile, "").trim();
 
-  const poolSelection = await selectAccountForRun(model, command);
+  const companyId = agent.companyId;
+  assertSafePoolId(companyId, "companyId");
+  const companyPoolConfig = await readCompanyPoolRuntimeConfig(companyId);
+  const routingMode: "leadership" | "worker" = isAgentLeadershipRole(
+    agent,
+    config,
+    companyPoolConfig?.managementRoles,
+  )
+    ? "leadership"
+    : "worker";
+  const executionModel =
+    routingMode === "leadership" && classifyAntigravityModelFamily(model) !== "argon"
+      ? DEFAULT_LEADERSHIP_ARGON_MODEL
+      : model;
+  const poolSelection = await selectAccountForRun(
+    companyId,
+    executionModel,
+    command,
+    DEFAULT_POOL_DIR,
+    explicitAccountProfile && explicitAccountProfile !== "auto" ? explicitAccountProfile : null,
+  );
   if (!poolSelection.ok) {
     const reason = poolSelection.reason || "Adapter antigravity_local is unavailable";
     await onLog("stderr", `[antigravity-pool] ${reason}\n`);
@@ -241,13 +267,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       signal: null,
       timedOut: false,
       errorMessage: reason,
-      errorCode: poolSelection.paused ? "adapter_paused" : "quota_threshold_reached",
+      errorCode: poolSelection.paused
+        ? "adapter_paused"
+        : poolSelection.state.accounts.length === 0
+          ? "account_not_configured"
+          : "quota_threshold_reached",
     };
   }
   if (poolSelection.failoverLog) {
     await onLog("stdout", `[antigravity-pool] ${poolSelection.failoverLog}\n`);
   }
-  const selectedPoolAccount = poolSelection.selectedAccount;
+  const selectedPoolAccount = poolSelection.selectedAccount!;
 
   const timeoutSec = resolveAdapterExecutionTargetTimeoutSec(
     executionTarget,
@@ -342,95 +372,23 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     baseEnv.PAPERCLIP_API_KEY = authToken;
   }
 
-  // Resolve account pool routing & model-family rotation
-  const isTestCapture = hasNonEmptyEnvValue(envConfig, "PAPERCLIP_TEST_CAPTURE_PATH");
-  const companyPoolConfig = await readCompanyPoolRuntimeConfig(agent.companyId);
-  const poolEnabled =
-    Boolean(explicitAccountProfile) ||
-    Boolean(companyPoolConfig) ||
-    (!isTestCapture && getAntigravityAccountCredentialsSync("account-1").isConnected);
-
-  const routingMode: "leadership" | "worker" = isAgentLeadershipRole(
-    agent,
-    config,
-    companyPoolConfig?.managementRoles,
-  )
-    ? "leadership"
-    : "worker";
-
-  let candidatePlan: AntigravityExecutionCandidate[] = [
-    {
-      accountKey: "default",
-      model,
-      family: classifyAntigravityModelFamily(model),
-      usagePct: 0,
-      weeklyUsagePct: 0,
-    },
-  ];
-  let autoRotateOnRateLimit = asBoolean(
+  // Company pool settings may tune retry behavior, but account selection and
+  // all OAuth homes are exclusively sourced from this company's pool state.
+  const autoRotateOnRateLimit = asBoolean(
     config.autoRotateOnRateLimit,
     companyPoolConfig?.autoRotateOnRateLimit ?? true,
   );
-
-  if (poolEnabled) {
-    const poolKeys =
-      companyPoolConfig?.workerAccountPool && companyPoolConfig.workerAccountPool.length > 0
-        ? companyPoolConfig.workerAccountPool.map((m) => m.key)
-        : ["account-1", "account-2", "account-3"];
-    const thresholdPct = companyPoolConfig?.rotationThresholdPct ?? 85;
-    const manualActive =
-      explicitAccountProfile && explicitAccountProfile !== "auto"
-        ? explicitAccountProfile
-        : companyPoolConfig?.manualActiveAccount ?? null;
-
-    const effectiveRequestedModel =
-      isTestCapture && !companyPoolConfig && (!config.model || config.model === DEFAULT_ANTIGRAVITY_LOCAL_MODEL)
-        ? DEFAULT_ANTIGRAVITY_LOCAL_MODEL
-        : model;
-
-    const plan = await selectAntigravityExecutionPlan(poolKeys, thresholdPct, {
-      routingMode,
-      manualActiveAccount: manualActive,
-      requestedModel: effectiveRequestedModel,
-      skipLiveProbe: isTestCapture,
-    });
-
-    const resolvedCandidates =
-      isTestCapture && !companyPoolConfig && (!config.model || config.model === DEFAULT_ANTIGRAVITY_LOCAL_MODEL)
-        ? plan.candidates.map((c) => ({ ...c, model: DEFAULT_ANTIGRAVITY_LOCAL_MODEL }))
-        : plan.candidates;
-
-    if (
-      explicitAccountProfile &&
-      explicitAccountProfile !== "auto" &&
-      !resolvedCandidates.some((c) => c.accountKey === explicitAccountProfile)
-    ) {
-      const firstModel = resolvedCandidates[0]?.model ?? model;
-      candidatePlan = [
-        {
-          accountKey: explicitAccountProfile,
-          model: firstModel,
-          family: classifyAntigravityModelFamily(firstModel),
-          usagePct: 0,
-          weeklyUsagePct: 0,
-        },
-        ...resolvedCandidates,
-      ];
-    } else if (resolvedCandidates.length > 0) {
-      candidatePlan = resolvedCandidates;
-    }
-
-    const primaryCandidate = candidatePlan[0]!;
-    if (plan.wasAutoRotated && companyPoolConfig) {
-      await updateCompanyActivePoolAccount(agent.companyId, primaryCandidate.accountKey, true);
-      await onLog(
-        "stderr",
-        `[paperclip] Pool Antigravity (${routingMode === "leadership" ? "Liderança / Gemini 4 Argon" : "Worker"}) selecionou "${primaryCandidate.accountKey}" com modelo "${primaryCandidate.model}" (${plan.status}).\n`,
-      );
-    } else if (companyPoolConfig && companyPoolConfig.lastActiveAccount !== primaryCandidate.accountKey) {
-      await updateCompanyActivePoolAccount(agent.companyId, primaryCandidate.accountKey, false);
-    }
-  }
+  const accountById = new Map(
+    poolSelection.state.accounts.map((account) => [account.id, account] as const),
+  );
+  const candidateForAccount = (account: PoolAccount): AntigravityExecutionCandidate => ({
+    accountKey: account.id,
+    model: executionModel,
+    family: classifyAntigravityModelFamily(executionModel),
+    usagePct: 0,
+    weeklyUsagePct: 0,
+  });
+  let currentCandidate = candidateForAccount(selectedPoolAccount);
 
   const extraArgs = (() => {
     const fromExtraArgs = asStringArray(config.extraArgs);
@@ -467,12 +425,19 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const runtimeSessionId = asString(runtimeSessionParams.sessionId, runtime?.sessionId ?? "");
   const runtimeSessionCwd = asString(runtimeSessionParams.cwd, "");
   const runtimeSessionAccount = asString(runtimeSessionParams.accountProfile, "");
+  const runtimeSessionCompanyId = asString(runtimeSessionParams.companyId, "");
   const runtimeRemoteExecution = parseObject(runtimeSessionParams.remoteExecution);
   const canResumeSessionBase =
     runtimeSessionId.length > 0 &&
+    runtimeSessionCompanyId === companyId &&
     (runtimeSessionCwd.length === 0 || path.resolve(runtimeSessionCwd) === path.resolve(effectiveExecutionCwd)) &&
     adapterExecutionTargetSessionMatches(runtimeRemoteExecution, runtimeExecutionTarget);
-  if (runtimeSessionId && !canResumeSessionBase) {
+  if (runtimeSessionId && runtimeSessionCompanyId !== companyId) {
+    await onLog(
+      "stdout",
+      `[paperclip] Antigravity session "${runtimeSessionId}" belongs to another or unspecified company; starting a fresh session.\n`,
+    );
+  } else if (runtimeSessionId && !canResumeSessionBase) {
     await onLog(
       "stdout",
       `[paperclip] Antigravity session "${runtimeSessionId}" was saved for cwd "${runtimeSessionCwd}" and will not be resumed in "${effectiveExecutionCwd}".\n`,
@@ -555,23 +520,29 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   const runAttempt = async (candidate: AntigravityExecutionCandidate, resumeSessionId: string | null) => {
     const { accountKey, model: candidateModel } = candidate;
-    const attemptEnv: Record<string, string> = { ...baseEnv };
-    if (accountKey && accountKey !== "default") {
-      try {
-        const profileHome = await prepareAntigravityAccountProfileHome(accountKey, cwd);
-        attemptEnv.HOME = profileHome;
-        attemptEnv.PAPERCLIP_ANTIGRAVITY_ACCOUNT = accountKey;
-      } catch {
-        // Keep default HOME if preparation fails
-      }
+    const account = accountById.get(accountKey);
+    if (!account) {
+      throw new Error(`Antigravity account ${accountKey} is not configured for company ${companyId}`);
     }
+    await assertAccountHomeIsIsolated(companyId, account, DEFAULT_POOL_DIR);
+    const attemptEnv: Record<string, string> = { ...baseEnv };
+    const profileHome = await prepareAntigravityAccountProfileHome(accountKey, cwd, companyId);
+    if (path.resolve(profileHome) !== path.resolve(account.homeDir)) {
+      throw new Error(`Antigravity profile HOME does not match company ${companyId} account ${accountKey}.`);
+    }
+    await assertAccountHomeIsIsolated(companyId, account, DEFAULT_POOL_DIR);
+    attemptEnv.HOME = account.homeDir;
+    attemptEnv.PAPERCLIP_ANTIGRAVITY_ACCOUNT = accountKey;
 
     if (!executionTargetIsRemote) {
       await ensureAntigravitySkillsInjected(
         onLog,
         antigravitySkillEntries.filter((entry) => !isPaperclipSkillSourceMissing(entry)),
         desiredAntigravitySkillNames,
-        resolveAntigravitySkillsHome(config, accountKey !== "default" ? accountKey : null),
+        resolveAntigravitySkillsHome(
+          { ...config, env: { ...envConfig, HOME: account.homeDir } },
+          accountKey,
+        ),
       );
     }
 
@@ -666,9 +637,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   const canAccountResumeConversation = async (accountKey: string, sessionId: string | null): Promise<boolean> => {
     if (!sessionId || !canResumeSessionBase) return false;
-    if (accountKey === "default") return true;
 
-    if (runtimeSessionAccount && runtimeSessionAccount !== accountKey) {
+    if (runtimeSessionAccount !== accountKey) {
       await onLog(
         "stdout",
         `[paperclip] Antigravity session "${sessionId}" belonged to "${runtimeSessionAccount}"; starting fresh session on "${accountKey}" with handoff.\n`,
@@ -676,9 +646,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       return false;
     }
 
-    const profileHome = getAntigravityProfileHome(accountKey);
+    if (runtimeSessionCompanyId !== companyId) return false;
+    const account = accountById.get(accountKey);
+    if (!account) return false;
+    if (accountKey === "default") return true;
+    const profileHome = account.homeDir;
     const brainRoot = path.join(profileHome, ".gemini", "antigravity-cli", "brain");
-    if (!isTestCapture && fsSync.existsSync(brainRoot)) {
+    if (fsSync.existsSync(brainRoot)) {
       const convDir = path.join(brainRoot, sessionId);
       if (!fsSync.existsSync(convDir)) {
         await onLog(
@@ -693,8 +667,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   };
 
   try {
-    let activeCandidateIndex = 0;
-    let currentCandidate = candidatePlan[0]!;
+    const attemptedAccountIds = new Set<string>([currentCandidate.accountKey]);
     const canResumeInitial = await canAccountResumeConversation(
       currentCandidate.accountKey,
       canResumeSessionBase ? runtimeSessionId : null,
@@ -740,48 +713,28 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ? parsedResetMs
           : Date.now() + DEFAULT_RATE_LIMIT_COOLDOWN_MS;
 
-      if (hitRateLimit) {
-        setAntigravityCooldown(
-          currentCandidate.accountKey,
-          cooldownUntilMs,
-          `Rate limit (429 / Cota esgotada) em ${currentCandidate.model}`,
-          currentCandidate.family,
-        );
-      } else {
-        setAntigravityCooldown(
-          currentCandidate.accountKey,
-          cooldownUntilMs,
-          "Falha de autenticação detectada em execução",
-        );
-      }
+      await markAccountCooldown(
+        companyId,
+        currentCandidate.accountKey,
+        new Date(cooldownUntilMs).toISOString(),
+      );
 
-      if (!autoRotateOnRateLimit || activeCandidateIndex + 1 >= candidatePlan.length) {
+      if (!autoRotateOnRateLimit || attemptedAccountIds.size >= poolSelection.state.accounts.length) {
         break;
       }
 
-      activeCandidateIndex++;
-      if (!hitRateLimit) {
-        while (
-          activeCandidateIndex < candidatePlan.length &&
-          candidatePlan[activeCandidateIndex]!.accountKey === currentCandidate.accountKey
-        ) {
-          activeCandidateIndex++;
-        }
-        if (activeCandidateIndex >= candidatePlan.length) {
-          break;
-        }
-      }
-
-      const nextCandidate = candidatePlan[activeCandidateIndex]!;
+      const nextSelection = await selectAccountForRun(companyId, executionModel, command, DEFAULT_POOL_DIR);
+      if (!nextSelection.ok || !nextSelection.selectedAccount) break;
+      const nextAccount = nextSelection.selectedAccount;
+      if (attemptedAccountIds.has(nextAccount.id)) break;
+      const nextCandidate = candidateForAccount(nextAccount);
       await onLog(
         "stderr",
         `[paperclip] "${currentCandidate.accountKey}" (${currentCandidate.model}) atingiu limite/erro; rotacionando automaticamente para "${nextCandidate.accountKey}" (${nextCandidate.model}) e repetindo execução...\n`,
       );
-      if (nextCandidate.accountKey !== currentCandidate.accountKey) {
-        await updateCompanyActivePoolAccount(agent.companyId, nextCandidate.accountKey, true);
-      }
 
       currentCandidate = nextCandidate;
+      attemptedAccountIds.add(currentCandidate.accountKey);
       didRetryFresh = true;
       initialResumeId = null;
       attempt = await runAttempt(currentCandidate, null);
@@ -802,7 +755,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       ? ({
           sessionId: resolvedSessionId,
           cwd: effectiveExecutionCwd,
-          ...(currentCandidate.accountKey !== "default" ? { accountProfile: currentCandidate.accountKey } : {}),
+          accountProfile: currentCandidate.accountKey,
+          companyId,
           ...(workspaceId ? { workspaceId } : {}),
           ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
           ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),

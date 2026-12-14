@@ -14,6 +14,7 @@ describe("session codec and params parser", () => {
     it("successfully parses valid session parameters with exact camelCase structure", () => {
       const input = {
         sessionId: "session-123",
+        companyId: "company-1",
         cwd: "/home/developer/workspace",
         accountProfile: "account-1",
         workspaceId: "ws-abc",
@@ -24,6 +25,7 @@ describe("session codec and params parser", () => {
       const result = parseSessionParams(input);
       expect(result).toEqual({
         sessionId: "session-123",
+        companyId: "company-1",
         cwd: "/home/developer/workspace",
         accountProfile: "account-1",
         workspaceId: "ws-abc",
@@ -95,10 +97,16 @@ describe("session codec and params parser", () => {
     });
 
     it("serializes valid session params", () => {
-      const input = { sessionId: "session-ok", cwd: "/project", accountProfile: "account-1" };
+      const input = {
+        sessionId: "session-ok",
+        companyId: "company-1",
+        cwd: "/project",
+        accountProfile: "account-1",
+      };
       const result = sessionCodec.serialize(input);
       expect(result).toEqual({
         sessionId: "session-ok",
+        companyId: "company-1",
         cwd: "/project",
         accountProfile: "account-1",
       });

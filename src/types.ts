@@ -187,6 +187,8 @@ export interface AntigravitySessionParams extends Record<string, unknown> {
   cwd?: string;
   /** The account profile associated with this session (isolates credentials and brain transcripts). */
   accountProfile?: string;
+  /** The organization that owns this OAuth profile and conversation session. */
+  companyId?: string;
   /** The ID of the active workspace associated with this session in Paperclip. */
   workspaceId?: string;
   /** The Git repository URL of the project, if applicable. */

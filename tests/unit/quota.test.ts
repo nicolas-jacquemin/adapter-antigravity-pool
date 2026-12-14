@@ -19,6 +19,7 @@ import {
   DEFAULT_LEADERSHIP_ARGON_MODEL,
   DEFAULT_WORKER_GEMINI_MODEL,
 } from "../../src/server/quota.js";
+import { getAccountHomeDir, PRIMARY_COMPANY_ID } from "../../src/server/pool-state.js";
 import type { AccountQuotaState, LiveCloudCodeQuota } from "../../src/types.js";
 
 describe("Antigravity Quota and Account Pooling", () => {
@@ -127,7 +128,8 @@ describe("Antigravity Quota and Account Pooling", () => {
       const realHome = resolveRealHomeDir();
       expect(realHome).not.toContain(`${path.sep}.paperclip${path.sep}credentials${path.sep}antigravity`);
       const profileHome = getAntigravityProfileHome("account-2");
-      expect(profileHome).toContain("account-2");
+      expect(profileHome).toBe(getAccountHomeDir(PRIMARY_COMPANY_ID, "account-2"));
+      expect(getAntigravityProfileHome("account-2", "company-beta")).not.toBe(profileHome);
     });
   });
 

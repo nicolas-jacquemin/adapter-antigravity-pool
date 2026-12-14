@@ -61,6 +61,9 @@ export function resolveAntigravityModel(
 /** Supported modern models list exposed to Paperclip web console. */
 export const models: AntigravityModelDefinition[] = [
   { id: "inherit", label: "Auto (Inherit)" },
+  { id: "gemini-4-argon-high", label: "Gemini 4 Argon (High)" },
+  { id: "gemini-3.8-flash-high", label: "Gemini 3.8 Flash (High)" },
+  { id: "gpt-oss-120b-medium", label: "GPT-OSS 120B (Medium)" },
   { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
   { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh)" },
   { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)" },

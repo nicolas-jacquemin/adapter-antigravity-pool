@@ -4,7 +4,7 @@
   "license": "MIT",
   "homepage": "https://github.com/weslleycapelari/adapter-antigravity-local",
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node --input-type=module -e \"import fs from 'node:fs'; fs.copyFileSync('ui-parser.js', 'dist/ui-parser.js')\"",
     "clean": "rm -rf dist",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
@@ -22,7 +22,8 @@
     ".": "./dist/index.js",
     "./server": "./dist/server/index.js",
     "./ui": "./dist/ui/index.js",
-    "./cli": "./dist/cli/index.js"
+    "./cli": "./dist/cli/index.js",
+    "./ui-parser.js": "./dist/ui-parser.js"
   },
   "publishConfig": {
     "access": "public",
@@ -42,13 +43,17 @@
       "./cli": {
         "types": "./dist/cli/index.d.ts",
         "import": "./dist/cli/index.js"
+      },
+      "./ui-parser.js": {
+        "import": "./dist/ui-parser.js"
       }
     },
     "main": "./dist/index.js",
     "types": "./dist/index.d.ts"
   },
   "files": [
-    "dist"
+    "dist",
+    "ui-parser.js"
   ],
   "dependencies": {
     "@paperclipai/adapter-utils": "^2026.1012.0",
