@@ -17,6 +17,7 @@ This adapter serves as a robust, fully typed, production-ready integration suppo
 - **🚀 Modern Stream-JSON Telemetry**: Native parsing for `stream-json` events (`init`, `step_update`, `tool_call`, `tool_result`, `agent_response` with text deltas, `thinking` with reasoning deltas, `subagent_info`, and `result`).
 - **🧠 Reasoning / Thinking Effort Control**: Full support for `--effort` levels (`low`, `medium`, `high`, `xhigh`, `max`), mapping directly to Antigravity's thinking models.
 - **🔄 Multi-Account Quota Pooling**: Intelligent profile pool routing (`account-1`, `account-2`, etc.) with automatic rotation, live Google Cloud Code API quota introspection, 5-hour and 7-day rolling window ledgers, and offline brain transcript usage scanners.
+- **🏢 Organization-Isolated OAuth**: Pool state and OAuth homes are scoped to each Paperclip company; no account profile or resumed conversation is reused across companies.
 - **🛡️ Auto-Recovery & 429 Failover**: Transparent retry with fresh session handoff on expired/corrupted conversations, and automatic rotation to secondary account candidates when hitting rate limits.
 - **🛠️ Tools, MCP & Subagent Lifecycle**: Real-time transcript tracking for native tools (`run_command`, `read_file`, `edit_file`, `web_search`), Model Context Protocol (MCP) servers, and hierarchical subagent executions (`invoke_subagent`).
 - **📂 Modern Skills Management**: Automatically mounts Paperclip skills to `~/.gemini/antigravity-cli/skills` using Windows directory junctions (no admin rights needed) or Unix symlinks.
@@ -71,6 +72,19 @@ For comprehensive installation and configuration guides, check:
 ---
 
 ## 🔌 Paperclip Configuration
+
+### Organization account pools
+
+Each Paperclip company has its own pool at
+`/app/data/antigravity-accounts/<companyId>/pool-state.json`. Each account's
+OAuth `HOME` is fixed to
+`/app/data/antigravity-accounts/<companyId>/<accountId>/`; account IDs and
+company IDs may contain only letters, numbers, `_`, and `-`. A pool can be
+paused independently with `"paused": true`. New companies start with an empty
+pool and report `No Antigravity OAuth account configured for company <companyId>`
+until an account is configured. The former global pool and legacy
+`/app/data/gemini-auth` credentials are migrated only for the primary company
+(`7547141c-fafc-4068-b709-a3b6fd8edb08`).
 
 ### Configuration Schema
 

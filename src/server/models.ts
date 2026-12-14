@@ -6,7 +6,7 @@ import { DEFAULT_AGY_BIN, readPoolState } from "./pool-state.js";
 const pexecFile = promisify(execFile);
 
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
-let cachedModels: { items: AntigravityModelDefinition[]; at: number } | null = null;
+const cachedModels = new Map<string, { items: AntigravityModelDefinition[]; at: number }>();
 
 /**
  * Parses `agy models` CLI output into AntigravityModelDefinition[].
@@ -79,19 +79,21 @@ export function parseAgyModelsOutput(output: string): AntigravityModelDefinition
 export async function discoverModels(
   fallbackModels: AntigravityModelDefinition[] = [],
   agyBin = DEFAULT_AGY_BIN,
+  companyId?: string,
 ): Promise<AntigravityModelDefinition[]> {
-  if (cachedModels && Date.now() - cachedModels.at < CACHE_TTL_MS) {
-    return cachedModels.items;
-  }
+  if (!companyId) return fallbackModels;
+  const cached = cachedModels.get(companyId);
+  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.items;
 
-  let homeDir = process.env.HOME || "/paperclip";
+  let homeDir: string | null = null;
   try {
-    const state = await readPoolState();
+    const state = await readPoolState(companyId);
     const active = state.accounts.find((a) => a.id === state.activeAccountId) ?? state.accounts[0];
     if (active?.homeDir) homeDir = active.homeDir;
   } catch {
-    // Use default HOME
+    return fallbackModels;
   }
+  if (!homeDir) return fallbackModels;
 
   try {
     const { stdout } = await pexecFile(agyBin, ["models"], {
@@ -100,7 +102,7 @@ export async function discoverModels(
     });
     const discovered = parseAgyModelsOutput(stdout);
     if (discovered.length > 0) {
-      cachedModels = { items: discovered, at: Date.now() };
+      cachedModels.set(companyId, { items: discovered, at: Date.now() });
       return discovered;
     }
   } catch {

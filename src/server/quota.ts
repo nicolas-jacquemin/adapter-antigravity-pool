@@ -31,6 +31,11 @@ import type {
   LiveCloudCodeQuota,
   TranscriptAccountStats,
 } from "../types.js";
+import {
+  assertSafePoolId,
+  getAccountHomeDir,
+  PRIMARY_COMPANY_ID,
+} from "./pool-state.js";
 
 const pexecFile = promisify(execFile);
 
@@ -92,9 +97,8 @@ interface QuotaStore {
 }
 
 /**
- * Resolves the real OS user home directory, stripping any nested
- * `.paperclip/credentials/antigravity/<account>` path if `process.env.HOME`
- * was overridden in the current process environment.
+ * Resolves the actual OS user home independently of an account-scoped `HOME`
+ * supplied to a child process.
  *
  * @returns Absolute path to the real user home directory.
  */
@@ -115,17 +119,17 @@ export function resolveRealHomeDir(): string {
 }
 
 /**
- * Resolves the isolated home directory for a given account profile.
+ * Resolves the isolated company/account home directory for a given profile.
  *
  * @param accountKey - Account identifier (e.g., "account-1", "account-2", "default").
+ * @param companyId - Organization identifier (defaults to the primary company for compatibility).
  * @returns Absolute path to the account profile home.
  */
-export function getAntigravityProfileHome(accountKey: string): string {
-  const realHome = resolveRealHomeDir();
-  if (!accountKey || accountKey === "default") {
-    return realHome;
-  }
-  return path.join(realHome, ".paperclip", "credentials", "antigravity", accountKey);
+export function getAntigravityProfileHome(
+  accountKey: string,
+  companyId = PRIMARY_COMPANY_ID,
+): string {
+  return getAccountHomeDir(companyId, accountKey);
 }
 
 function getStorePath(): string {
@@ -1785,19 +1789,24 @@ export function isAgentLeadershipRole(
 
 /**
  * Prepares an isolated Antigravity account profile directory (`~/.paperclip/credentials/antigravity/account-X`)
- * so that `agy` runs headlessly without interactive prompts and has access to user git/ssh/paperclip configs.
+ * so that `agy` runs headlessly. Company-scoped profiles never link shared host directories.
  *
  * @param accountKey - Account identifier.
  * @param workspaceCwd - Target workspace directory.
+ * @param companyId - Optional company scope for isolated OAuth profiles.
  * @returns Absolute path to prepared profile directory.
  */
 export async function prepareAntigravityAccountProfileHome(
   accountKey: string,
   workspaceCwd: string,
+  companyId?: string,
 ): Promise<string> {
   const realHome = resolveRealHomeDir();
-  const profileHome = getAntigravityProfileHome(accountKey);
-  if (profileHome === realHome) return realHome;
+  if (companyId) {
+    assertSafePoolId(companyId, "companyId");
+    assertSafePoolId(accountKey, "accountId");
+  }
+  const profileHome = getAntigravityProfileHome(accountKey, companyId ?? PRIMARY_COMPANY_ID);
 
   const agyCliDir = path.join(profileHome, ".gemini", "antigravity-cli");
   await fs.mkdir(agyCliDir, { recursive: true });
@@ -1829,7 +1838,7 @@ export async function prepareAntigravityAccountProfileHome(
     // ignore settings write error
   }
 
-  const sharedEntries = [".gitconfig", ".ssh", ".npmrc", ".nvm", ".local", ".cargo", ".paperclip"];
+  const sharedEntries = [".gitconfig", ".ssh", ".npmrc", ".nvm", ".cargo"];
   for (const entry of sharedEntries) {
     const sourcePath = path.join(realHome, entry);
     const targetPath = path.join(profileHome, entry);

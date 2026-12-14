@@ -13,6 +13,11 @@ export {
   writePoolStateAtomic,
   ensurePoolStateInitialized,
   selectAccountForRun,
+  assertAccountHomeIsIsolated,
+  assertSafePoolId,
+  getAccountHomeDir,
+  getCompanyPoolDir,
+  getCompanyPoolStatePath,
   refreshAccountQuota,
   markAccountCooldown,
   mapModelToGroup,
@@ -105,6 +110,8 @@ export function parseSessionParams(record: Record<string, unknown>): Antigravity
     readNonEmptyString(record.accountProfile) ??
     readNonEmptyString(record.account_profile);
 
+  const companyId = readNonEmptyString(record.companyId) ?? readNonEmptyString(record.company_id);
+
   const workspaceId =
     readNonEmptyString(record.workspaceId) ??
     readNonEmptyString(record.workspace_id);
@@ -126,6 +133,7 @@ export function parseSessionParams(record: Record<string, unknown>): Antigravity
     sessionId,
     ...(cwd ? { cwd } : {}),
     ...(accountProfile ? { accountProfile } : {}),
+    ...(companyId ? { companyId } : {}),
     ...(workspaceId ? { workspaceId } : {}),
     ...(repoUrl ? { repoUrl } : {}),
     ...(repoRef ? { repoRef } : {}),

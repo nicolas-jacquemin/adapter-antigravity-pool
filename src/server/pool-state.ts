@@ -34,8 +34,9 @@ export interface PoolAccount {
 }
 
 export interface PoolState {
+  companyId: string;
   paused: boolean;
-  activeAccountId: string;
+  activeAccountId: string | null;
   accounts: PoolAccount[];
   lastRunAt?: string | null;
   lastRun?: {
@@ -49,13 +50,147 @@ export interface PoolState {
 export const DEFAULT_POOL_DIR =
   process.env.ANTIGRAVITY_POOL_DIR || "/app/data/antigravity-accounts";
 export const LEGACY_GEMINI_AUTH_DIR =
-  process.env.ANTIGRAVITY_LEGACY_AUTH_DIR || "/app/data/home/gemini";
+  process.env.ANTIGRAVITY_LEGACY_AUTH_DIR || "/app/data/gemini-auth";
+const PREVIOUS_LEGACY_GEMINI_AUTH_DIR =
+  process.env.ANTIGRAVITY_PREVIOUS_LEGACY_AUTH_DIR || "/app/data/home/gemini";
 export const DEFAULT_AGY_BIN =
   process.env.ANTIGRAVITY_CLI_BIN || "/paperclip/.local/bin/agy";
+export const PRIMARY_COMPANY_ID = "7547141c-fafc-4068-b709-a3b6fd8edb08";
 export const QUOTA_STALE_MS = 3 * 60 * 1000; // 3 minutes
+
+const SAFE_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
+
+export function assertSafePoolId(value: string, label: string): void {
+  if (typeof value !== "string" || value.trim() !== value || !SAFE_ID_PATTERN.test(value)) {
+    throw new Error(`Invalid ${label}: expected only letters, numbers, "_" or "-".`);
+  }
+}
+
+export function getCompanyPoolDir(companyId: string, baseDir = DEFAULT_POOL_DIR): string {
+  assertSafePoolId(companyId, "companyId");
+  return path.resolve(baseDir, companyId);
+}
+
+export function getAccountHomeDir(
+  companyId: string,
+  accountId: string,
+  baseDir = DEFAULT_POOL_DIR,
+): string {
+  assertSafePoolId(accountId, "accountId");
+  return path.join(getCompanyPoolDir(companyId, baseDir), accountId);
+}
 
 export function getPoolStatePath(poolDir = DEFAULT_POOL_DIR): string {
   return path.join(poolDir, "pool-state.json");
+}
+
+export function getCompanyPoolStatePath(companyId: string, baseDir = DEFAULT_POOL_DIR): string {
+  return getPoolStatePath(getCompanyPoolDir(companyId, baseDir));
+}
+
+function isPathInside(parent: string, candidate: string): boolean {
+  const relative = path.relative(parent, candidate);
+  return relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+async function copyLegacyOAuthHome(sourceHome: string, targetHome: string): Promise<void> {
+  const sourceOAuthDir = path.join(sourceHome, ".gemini");
+  if (!fsSync.existsSync(sourceOAuthDir)) return;
+  await assertNoSymlinksInTree(sourceOAuthDir);
+  await fs.mkdir(targetHome, { recursive: true });
+  await fs.cp(sourceOAuthDir, path.join(targetHome, ".gemini"), {
+    recursive: true,
+    force: false,
+    errorOnExist: true,
+  });
+}
+
+async function assertNoSymlinksInTree(directory: string): Promise<void> {
+  if ((await fs.lstat(directory)).isSymbolicLink()) {
+    throw new Error(`Refusing symlinked legacy OAuth directory: ${directory}`);
+  }
+  for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+    const entryPath = path.join(directory, entry.name);
+    const stats = await fs.lstat(entryPath);
+    if (stats.isSymbolicLink()) {
+      throw new Error(`Refusing symlink inside legacy OAuth directory: ${entryPath}`);
+    }
+    if (stats.isDirectory()) await assertNoSymlinksInTree(entryPath);
+  }
+}
+
+async function assertCompanyPoolDirIsIsolated(companyId: string, baseDir: string): Promise<string> {
+  const companyDir = getCompanyPoolDir(companyId, baseDir);
+  await fs.mkdir(baseDir, { recursive: true });
+  try {
+    if ((await fs.lstat(companyDir)).isSymbolicLink()) {
+      throw new Error(`Refusing symlinked Antigravity company directory: ${companyDir}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  await fs.mkdir(companyDir, { recursive: true });
+  if ((await fs.lstat(companyDir)).isSymbolicLink()) {
+    throw new Error(`Refusing symlinked Antigravity company directory: ${companyDir}`);
+  }
+
+  const [realBaseDir, realCompanyDir] = await Promise.all([
+    fs.realpath(baseDir),
+    fs.realpath(companyDir),
+  ]);
+  if (
+    !isPathInside(realBaseDir, realCompanyDir) ||
+    realCompanyDir !== path.join(realBaseDir, companyId)
+  ) {
+    throw new Error(`Refusing Antigravity company directory outside pool root: ${companyDir}`);
+  }
+  return companyDir;
+}
+
+/**
+ * Confirms that a pool account uses only its own company's account directory.
+ * The exact expected path prevents two accounts in one company sharing a HOME.
+ */
+export async function assertAccountHomeIsIsolated(
+  companyId: string,
+  account: Pick<PoolAccount, "id" | "homeDir">,
+  baseDir = DEFAULT_POOL_DIR,
+): Promise<void> {
+  assertSafePoolId(companyId, "companyId");
+  if (typeof account.homeDir !== "string" || account.homeDir.length === 0) {
+    throw new Error(`Invalid Antigravity OAuth HOME for account ${account.id}.`);
+  }
+  assertSafePoolId(account.id, "accountId");
+
+  const companyDir = await assertCompanyPoolDirIsIsolated(companyId, baseDir);
+  const expectedHome = path.resolve(companyDir, account.id);
+  const resolvedHome = path.resolve(account.homeDir);
+  if (resolvedHome !== expectedHome || !isPathInside(companyDir, resolvedHome)) {
+    throw new Error(
+      `Refusing Antigravity OAuth HOME for account ${account.id}: it must be isolated under ${companyDir}.`,
+    );
+  }
+
+  try {
+    if ((await fs.lstat(expectedHome)).isSymbolicLink()) {
+      throw new Error(`Refusing symlinked Antigravity account HOME: ${expectedHome}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  await fs.mkdir(expectedHome, { recursive: true });
+  const [realCompanyDir, realHome] = await Promise.all([
+    fs.realpath(companyDir),
+    fs.realpath(expectedHome),
+  ]);
+  if (
+    !isPathInside(realCompanyDir, realHome) ||
+    realHome !== path.join(realCompanyDir, account.id)
+  ) {
+    throw new Error(
+      `Refusing Antigravity OAuth HOME for account ${account.id}: resolved path escapes its company/account directory.`,
+    );
+  }
 }
 
 /**
@@ -92,60 +227,160 @@ export async function writePoolStateAtomic(
 }
 
 /**
- * Initializes pool-state.json if missing, migrating /app/data/gemini-auth -> default.
+ * Initializes one company's pool state, migrating legacy global data only for
+ * the primary company.
  */
 export async function ensurePoolStateInitialized(
-  poolDir = DEFAULT_POOL_DIR,
+  companyId: string,
+  baseDir = DEFAULT_POOL_DIR,
   legacyAuthDir = LEGACY_GEMINI_AUTH_DIR,
 ): Promise<PoolState> {
-  const statePath = getPoolStatePath(poolDir);
-  const defaultHome = path.join(poolDir, "default");
-  const defaultGeminiDir = path.join(defaultHome, ".gemini");
-  await fs.mkdir(defaultHome, { recursive: true });
-
-  // Migrate legacy auth (/app/data/home/gemini -> default/.gemini) if missing
-  if (!fsSync.existsSync(defaultGeminiDir) && fsSync.existsSync(legacyAuthDir)) {
-    try {
-      await fs.cp(legacyAuthDir, defaultGeminiDir, { recursive: true, force: false });
-    } catch {
-      // Best-effort migration
-    }
-  }
+  assertSafePoolId(companyId, "companyId");
+  const companyDir = await assertCompanyPoolDirIsIsolated(companyId, baseDir);
+  const statePath = getPoolStatePath(companyDir);
 
   try {
     const raw = await fs.readFile(statePath, "utf8");
     const parsed = JSON.parse(raw) as PoolState;
-    if (parsed && Array.isArray(parsed.accounts)) {
-      return parsed;
+    if (!parsed || !Array.isArray(parsed.accounts)) {
+      throw new Error(`Invalid Antigravity pool state at ${statePath}: "accounts" must be an array.`);
     }
-  } catch {
-    // Initialize below
+    if (parsed.companyId !== companyId) {
+      throw new Error(
+        `Antigravity pool state at ${statePath} belongs to company ${parsed.companyId ?? "unknown"}, not ${companyId}.`,
+      );
+    }
+    const accountIds = new Set<string>();
+    for (const account of parsed.accounts) {
+      if (!account || typeof account !== "object") {
+        throw new Error(`Invalid Antigravity account in pool state at ${statePath}.`);
+      }
+      assertSafePoolId(account.id, "accountId");
+      if (accountIds.has(account.id)) {
+        throw new Error(`Duplicate Antigravity account ID ${account.id} in company ${companyId} pool state.`);
+      }
+      accountIds.add(account.id);
+      await assertAccountHomeIsIsolated(companyId, account, baseDir);
+    }
+    return parsed;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 
-  const initialState: PoolState = {
+  let initialState: PoolState = {
+    companyId,
     paused: false,
-    activeAccountId: "default",
-    accounts: [
-      {
-        id: "default",
-        label: "Compte Principal",
-        priority: 1,
-        homeDir: defaultHome,
-        minQuotaPercent: 15,
-        status: "active",
-        cooldownUntil: null,
-        lastQuotaCheck: null,
-        quotas: [],
-      },
-    ],
+    activeAccountId: null,
+    accounts: [],
   };
 
-  await writePoolStateAtomic(initialState, poolDir);
+  if (companyId === PRIMARY_COMPANY_ID) {
+    const legacyPoolPath = getPoolStatePath(baseDir);
+    let legacyState: PoolState | null = null;
+    try {
+      const raw = await fs.readFile(legacyPoolPath, "utf8");
+      const parsed = JSON.parse(raw) as PoolState;
+      if (parsed && Array.isArray(parsed.accounts)) legacyState = parsed;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw new Error(`Unable to migrate legacy Antigravity pool state: ${String(error)}`);
+      }
+    }
+
+    if (legacyState?.companyId && legacyState.companyId !== companyId) {
+      throw new Error(
+        `Refusing to migrate legacy Antigravity pool state owned by company ${legacyState.companyId}.`,
+      );
+    }
+    const migrationAuthDir = fsSync.existsSync(legacyAuthDir)
+      ? legacyAuthDir
+      : fsSync.existsSync(PREVIOUS_LEGACY_GEMINI_AUTH_DIR)
+        ? PREVIOUS_LEGACY_GEMINI_AUTH_DIR
+        : null;
+    if (legacyState?.accounts.length === 0 && migrationAuthDir) {
+      legacyState = null;
+    }
+
+    if (legacyState) {
+      const migratedAccounts: PoolAccount[] = [];
+      const migratedIds = new Set<string>();
+      const legacyHomes: string[] = [];
+      for (const account of legacyState.accounts) {
+        if (!account || typeof account !== "object" || typeof account.homeDir !== "string") {
+          throw new Error("Unable to migrate invalid account in legacy Antigravity pool state.");
+        }
+        assertSafePoolId(account.id, "accountId");
+        if (migratedIds.has(account.id)) {
+          throw new Error(`Duplicate Antigravity account ID ${account.id} in legacy pool state.`);
+        }
+        migratedIds.add(account.id);
+        const homeDir = getAccountHomeDir(companyId, account.id, baseDir);
+        const oldHome = path.resolve(account.homeDir);
+        if (oldHome === path.resolve(baseDir) || isPathInside(oldHome, homeDir)) {
+          throw new Error(
+            `Refusing to migrate unsafe legacy OAuth HOME for account ${account.id}: ${oldHome}`,
+          );
+        }
+        if (legacyHomes.some((existing) =>
+          existing === oldHome || isPathInside(existing, oldHome) || isPathInside(oldHome, existing)
+        )) {
+          throw new Error(
+            `Refusing to migrate shared or overlapping legacy OAuth HOME for account ${account.id}: ${oldHome}`,
+          );
+        }
+        legacyHomes.push(oldHome);
+        if (oldHome !== path.resolve(homeDir) && fsSync.existsSync(oldHome)) {
+          await copyLegacyOAuthHome(oldHome, homeDir);
+        }
+        migratedAccounts.push({ ...account, homeDir });
+      }
+      initialState = {
+        ...legacyState,
+        companyId,
+        accounts: migratedAccounts,
+      };
+    } else if (migrationAuthDir) {
+      const homeDir = getAccountHomeDir(companyId, "default", baseDir);
+      await assertNoSymlinksInTree(migrationAuthDir);
+      await fs.mkdir(homeDir, { recursive: true });
+      await fs.cp(migrationAuthDir, path.join(homeDir, ".gemini"), {
+        recursive: true,
+        force: false,
+        errorOnExist: true,
+      });
+      initialState = {
+        companyId,
+        paused: false,
+        activeAccountId: "default",
+        accounts: [
+          {
+            id: "default",
+            label: "Compte Principal",
+            priority: 1,
+            homeDir,
+            minQuotaPercent: 15,
+            status: "active",
+            cooldownUntil: null,
+            lastQuotaCheck: null,
+            quotas: [],
+          },
+        ],
+      };
+    }
+  }
+
+  await writePoolStateAtomic(initialState, companyDir);
+  for (const account of initialState.accounts) {
+    await assertAccountHomeIsIsolated(companyId, account, baseDir);
+  }
   return initialState;
 }
 
-export async function readPoolState(poolDir = DEFAULT_POOL_DIR): Promise<PoolState> {
-  return ensurePoolStateInitialized(poolDir);
+export async function readPoolState(
+  companyId: string,
+  baseDir = DEFAULT_POOL_DIR,
+): Promise<PoolState> {
+  return ensurePoolStateInitialized(companyId, baseDir);
 }
 
 /**
@@ -255,11 +490,14 @@ function isCooldownActive(account: PoolAccount, nowMs: number): boolean {
  * and performing preventive failover if remainingPercent <= threshold.
  */
 export async function selectAccountForRun(
+  companyId: string,
   model?: string | null,
   agyBin = DEFAULT_AGY_BIN,
-  poolDir = DEFAULT_POOL_DIR,
+  baseDir = DEFAULT_POOL_DIR,
+  preferredAccountId?: string | null,
 ): Promise<PoolSelectionResult> {
-  const state = await readPoolState(poolDir);
+  assertSafePoolId(companyId, "companyId");
+  const state = await readPoolState(companyId, baseDir);
   const group = mapModelToGroup(model);
 
   if (state.paused) {
@@ -278,16 +516,34 @@ export async function selectAccountForRun(
     return {
       ok: false,
       group,
-      reason: "No accounts configured in pool-state.json",
+      reason: `No Antigravity OAuth account configured for company ${companyId}`,
       state,
     };
   }
 
+  if (preferredAccountId) {
+    const preferred = state.accounts.find((account) => account.id === preferredAccountId);
+    if (!preferred) {
+      return {
+        ok: false,
+        group,
+        reason: `Antigravity account ${preferredAccountId} is not configured for company ${companyId}`,
+        state,
+      };
+    }
+  }
+
   const activeIdx = sorted.findIndex((a) => a.id === state.activeAccountId);
-  const ordered =
+  let ordered =
     activeIdx >= 0
       ? [sorted[activeIdx], ...sorted.filter((_, i) => i !== activeIdx)]
       : sorted;
+  if (preferredAccountId) {
+    ordered = [
+      state.accounts.find((account) => account.id === preferredAccountId)!,
+      ...ordered.filter((account) => account.id !== preferredAccountId),
+    ];
+  }
 
   let failoverLog: string | undefined;
   const previousActive = ordered[0];
@@ -340,7 +596,7 @@ export async function selectAccountForRun(
         model: model ?? null,
         startedAt,
       };
-      await writePoolStateAtomic(state, poolDir);
+      await writePoolStateAtomic(state, getCompanyPoolDir(companyId, baseDir));
       return {
         ok: true,
         selectedAccount: acc,
@@ -354,7 +610,7 @@ export async function selectAccountForRun(
     }
   }
 
-  await writePoolStateAtomic(state, poolDir);
+  await writePoolStateAtomic(state, getCompanyPoolDir(companyId, baseDir));
 
   const summary = state.accounts
     .map((a) => `${a.id}: ${getRemainingForGroup(a, group) ?? "?"}% (min ${getThresholdForGroup(a, group)}%)`)
@@ -374,15 +630,18 @@ export async function selectAccountForRun(
 }
 
 export async function markAccountCooldown(
+  companyId: string,
   accountId: string,
   resetAtIso?: string | null,
-  poolDir = DEFAULT_POOL_DIR,
+  baseDir = DEFAULT_POOL_DIR,
 ): Promise<void> {
-  const state = await readPoolState(poolDir);
+  assertSafePoolId(companyId, "companyId");
+  assertSafePoolId(accountId, "accountId");
+  const state = await readPoolState(companyId, baseDir);
   const acc = state.accounts.find((a) => a.id === accountId);
   if (!acc) return;
   acc.status = "cooldown";
   acc.cooldownUntil =
     resetAtIso || new Date(Date.now() + 60 * 60 * 1000).toISOString();
-  await writePoolStateAtomic(state, poolDir);
+  await writePoolStateAtomic(state, getCompanyPoolDir(companyId, baseDir));
 }

@@ -103,12 +103,15 @@ const plugin = registry[0];
 if (plugin.type !== "antigravity_local") {
   throw new Error("Invalid plugin type: " + plugin.type);
 }
+await fs.access(path.join(plugin.localPath, "ui-parser.js"));
+await fs.access(path.join(plugin.localPath, "dist", "ui-parser.js"));
 
 // 2. Import root package and all entry points
 const rootModule = await import("@weslleycapelari/adapter-antigravity-local");
 const serverModule = await import("@weslleycapelari/adapter-antigravity-local/server");
 const uiModule = await import("@weslleycapelari/adapter-antigravity-local/ui");
 const cliModule = await import("@weslleycapelari/adapter-antigravity-local/cli");
+const uiParserModule = await import("@weslleycapelari/adapter-antigravity-local/ui-parser.js");
 
 // 3. Verify createServerAdapter contract
 const serverAdapter = rootModule.createServerAdapter();
@@ -168,6 +171,9 @@ const parsedTranscript = uiModule.parseAntigravityStdoutLine(
 );
 if (!Array.isArray(parsedTranscript) || !parsedTranscript[0]?.text?.includes("Hello from Antigravity!")) {
   throw new Error("UI stdout parser failed");
+}
+if (typeof uiParserModule.parseStdoutLine !== "function") {
+  throw new Error("Packaged ui-parser.js entry point is missing");
 }
 
 // 6. Verify CLI event formatter

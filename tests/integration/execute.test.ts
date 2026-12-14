@@ -7,8 +7,22 @@
  * @license MIT
  */
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs/promises";
 import { execute } from "../../src/server/execute.js";
+import {
+  getAccountHomeDir,
+  getCompanyPoolDir,
+  writePoolStateAtomic,
+  type PoolAccount,
+  type PoolState,
+} from "../../src/server/pool-state.js";
+
+const { poolBaseDir } = vi.hoisted(() => {
+  const root = `/tmp/antigravity-execute-test-${process.pid}`;
+  process.env.ANTIGRAVITY_POOL_DIR = root;
+  return { poolBaseDir: root };
+});
 
 const {
   runAdapterExecutionTargetProcess,
@@ -59,8 +73,46 @@ vi.mock("@paperclipai/adapter-utils/server-utils", async () => {
 });
 
 describe("antigravity local execution", () => {
+  const companyId = "company-1";
+
+  function makeAccount(id: string, priority: number): PoolAccount {
+    return {
+      id,
+      label: id,
+      priority,
+      homeDir: getAccountHomeDir(companyId, id, poolBaseDir),
+      minQuotaPercent: 15,
+      status: priority === 1 ? "active" : "standby",
+      cooldownUntil: null,
+      lastQuotaCheck: new Date().toISOString(),
+      quotas: [],
+    };
+  }
+
+  async function writeCompanyState(accounts = [makeAccount("account-1", 1)]): Promise<void> {
+    const state: PoolState = {
+      companyId,
+      paused: false,
+      activeAccountId: accounts[0]?.id ?? null,
+      accounts,
+    };
+    await writePoolStateAtomic(state, getCompanyPoolDir(companyId, poolBaseDir));
+  }
+
+  beforeAll(async () => {
+    await fs.rm(poolBaseDir, { recursive: true, force: true });
+  });
+
+  beforeEach(async () => {
+    await writeCompanyState();
+  });
+
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  afterAll(async () => {
+    await fs.rm(poolBaseDir, { recursive: true, force: true });
   });
 
   it("successfully invokes agy with -p, stream-json output format, and permission flags", async () => {
@@ -94,6 +146,10 @@ describe("antigravity local execution", () => {
     expect(result.exitCode).toBe(0);
     expect(result.summary).toBe("Success response");
     expect(result.sessionId).toBe("conv-123");
+    expect(result.sessionParams).toMatchObject({
+      companyId,
+      accountProfile: "account-1",
+    });
     expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(1);
 
     const callArgs = runAdapterExecutionTargetProcess.mock.calls[0] as unknown as [
@@ -167,6 +223,8 @@ describe("antigravity local execution", () => {
         sessionId: "conv-existing-789",
         sessionParams: {
           sessionId: "conv-existing-789",
+          companyId,
+          accountProfile: "account-1",
           cwd: "/home/user/workspace",
         },
         sessionDisplayId: "conv-existing-789",
@@ -238,6 +296,8 @@ describe("antigravity local execution", () => {
         sessionId: "conv-expired-111",
         sessionParams: {
           sessionId: "conv-expired-111",
+          companyId,
+          accountProfile: "account-1",
           cwd: "/home/user/workspace",
         },
         sessionDisplayId: "conv-expired-111",
@@ -276,6 +336,8 @@ describe("antigravity local execution", () => {
         sessionId: "conv-other-cwd",
         sessionParams: {
           sessionId: "conv-other-cwd",
+          companyId,
+          accountProfile: "account-1",
           cwd: "/different/directory",
         },
         sessionDisplayId: "conv-other-cwd",
@@ -386,5 +448,111 @@ describe("antigravity local execution", () => {
       },
       provider: "antigravity",
     });
+  });
+
+  it("retries HTTP 429 only with an account from the same company's pool state", async () => {
+    await writeCompanyState([
+      makeAccount("account-1", 1),
+      makeAccount("account-2", 2),
+    ]);
+    const outsider: PoolAccount = {
+      ...makeAccount("account-2", 1),
+      homeDir: getAccountHomeDir("company-2", "account-2", poolBaseDir),
+    };
+    const outsiderState: PoolState = {
+      companyId: "company-2",
+      paused: false,
+      activeAccountId: "account-2",
+      accounts: [outsider],
+    };
+    await writePoolStateAtomic(outsiderState, getCompanyPoolDir("company-2", poolBaseDir));
+    runAdapterExecutionTargetProcess.mockResolvedValueOnce({
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      stdout: "",
+      stderr: "HTTP 429 Too Many Requests",
+      pid: 401,
+      startedAt: new Date().toISOString(),
+    });
+
+    const result = await execute({
+      runId: "run-local-429",
+      agent: {
+        id: "agent-1",
+        companyId,
+        name: "Antigravity Worker",
+        adapterType: "antigravity_local",
+        adapterConfig: {},
+      },
+      runtime: {
+        sessionId: null,
+        sessionParams: null,
+        sessionDisplayId: null,
+        taskKey: null,
+      },
+      config: { command: "agy" },
+      context: {
+        paperclipWorkspace: {
+          cwd: "/home/user/workspace",
+          source: "project_primary",
+        },
+      },
+      onLog: async () => {},
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(2);
+    const firstCall = runAdapterExecutionTargetProcess.mock.calls[0] as unknown as [
+      string,
+      unknown,
+      string,
+      string[],
+      { env: Record<string, string> },
+    ];
+    const retryCall = runAdapterExecutionTargetProcess.mock.calls[1] as unknown as [
+      string,
+      unknown,
+      string,
+      string[],
+      { env: Record<string, string> },
+    ];
+    expect(firstCall[4].env.HOME).toBe(getAccountHomeDir(companyId, "account-1", poolBaseDir));
+    expect(retryCall[4].env.HOME).toBe(getAccountHomeDir(companyId, "account-2", poolBaseDir));
+    expect(retryCall[4].env.HOME).not.toBe(outsider.homeDir);
+  });
+
+  it("returns a paused business result before starting the CLI", async () => {
+    await writeCompanyState([makeAccount("account-1", 1)]);
+    const state: PoolState = {
+      companyId,
+      paused: true,
+      activeAccountId: "account-1",
+      accounts: [makeAccount("account-1", 1)],
+    };
+    await writePoolStateAtomic(state, getCompanyPoolDir(companyId, poolBaseDir));
+
+    const result = await execute({
+      runId: "run-local-paused",
+      agent: {
+        id: "agent-1",
+        companyId,
+        name: "Antigravity Worker",
+        adapterType: "antigravity_local",
+        adapterConfig: {},
+      },
+      runtime: {
+        sessionId: null,
+        sessionParams: null,
+        sessionDisplayId: null,
+        taskKey: null,
+      },
+      config: { command: "agy" },
+      context: { paperclipWorkspace: { cwd: "/tmp", source: "project_primary" } },
+      onLog: async () => {},
+    });
+
+    expect(result).toMatchObject({ errorCode: "adapter_paused", exitCode: 0 });
+    expect(runAdapterExecutionTargetProcess).not.toHaveBeenCalled();
   });
 });
