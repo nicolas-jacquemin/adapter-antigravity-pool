@@ -57,6 +57,13 @@ export const DEFAULT_AGY_BIN =
   process.env.ANTIGRAVITY_CLI_BIN || "/paperclip/.local/bin/agy";
 export const PRIMARY_COMPANY_ID = "7547141c-fafc-4068-b709-a3b6fd8edb08";
 export const QUOTA_STALE_MS = 3 * 60 * 1000; // 3 minutes
+export const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes default cooldown on 429
+
+export function resolveDefaultRateLimitCooldownMs(): number {
+  const raw = Number(process.env.ANTIGRAVITY_RATE_LIMIT_COOLDOWN_MS);
+  if (Number.isFinite(raw) && raw > 0) return raw;
+  return DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+}
 
 const SAFE_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
 
@@ -642,6 +649,21 @@ export async function markAccountCooldown(
   if (!acc) return;
   acc.status = "cooldown";
   acc.cooldownUntil =
-    resetAtIso || new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    resetAtIso || new Date(Date.now() + resolveDefaultRateLimitCooldownMs()).toISOString();
+  await writePoolStateAtomic(state, getCompanyPoolDir(companyId, baseDir));
+}
+
+export async function markAccountAuthRequired(
+  companyId: string,
+  accountId: string,
+  baseDir = DEFAULT_POOL_DIR,
+): Promise<void> {
+  assertSafePoolId(companyId, "companyId");
+  assertSafePoolId(accountId, "accountId");
+  const state = await readPoolState(companyId, baseDir);
+  const acc = state.accounts.find((a) => a.id === accountId);
+  if (!acc) return;
+  acc.status = "auth_required";
+  acc.cooldownUntil = null;
   await writePoolStateAtomic(state, getCompanyPoolDir(companyId, baseDir));
 }

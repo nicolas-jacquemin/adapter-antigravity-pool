@@ -11,8 +11,10 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import fs from "node:fs/promises";
 import { execute } from "../../src/server/execute.js";
 import {
+  DEFAULT_RATE_LIMIT_COOLDOWN_MS,
   getAccountHomeDir,
   getCompanyPoolDir,
+  readPoolState,
   writePoolStateAtomic,
   type PoolAccount,
   type PoolState,
@@ -554,5 +556,150 @@ describe("antigravity local execution", () => {
 
     expect(result).toMatchObject({ errorCode: "adapter_paused", exitCode: 0 });
     expect(runAdapterExecutionTargetProcess).not.toHaveBeenCalled();
+  });
+
+  it("does not trigger cooldown when a successful run mentions 429 or auth terms in stdout", async () => {
+    await writeCompanyState([
+      makeAccount("account-1", 1),
+      makeAccount("account-2", 2),
+    ]);
+    runAdapterExecutionTargetProcess.mockResolvedValueOnce({
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      stdout:
+        '{"event":"message","role":"assistant","content":"Handled HTTP 429 rate limit and 401 refresh_token logic."}\n' +
+        '{"event":"result","result":{"status":"SUCCESS","conversation_id":"conv-ok","response":"Fixed 429 rate limit handling"}}\n',
+      stderr: "",
+      pid: 402,
+      startedAt: new Date().toISOString(),
+    });
+
+    const result = await execute({
+      runId: "run-false-positive-stdout",
+      agent: {
+        id: "agent-1",
+        companyId,
+        name: "Antigravity Worker",
+        adapterType: "antigravity_local",
+        adapterConfig: {},
+      },
+      runtime: {
+        sessionId: null,
+        sessionParams: null,
+        sessionDisplayId: null,
+        taskKey: null,
+      },
+      config: { command: "agy" },
+      context: {
+        paperclipWorkspace: {
+          cwd: "/home/user/workspace",
+          source: "project_primary",
+        },
+      },
+      onLog: async () => {},
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.errorCode).toBeUndefined();
+    expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(1);
+    const updated = await readPoolState(companyId, poolBaseDir);
+    expect(updated.accounts.find((a) => a.id === "account-1")?.status).toBe("active");
+    expect(updated.accounts.find((a) => a.id === "account-1")?.cooldownUntil).toBeNull();
+  });
+
+  it("marks auth_required (not cooldown) on authentication failures and rotates to another account", async () => {
+    await writeCompanyState([
+      makeAccount("account-1", 1),
+      makeAccount("account-2", 2),
+    ]);
+    runAdapterExecutionTargetProcess.mockResolvedValueOnce({
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      stdout: "",
+      stderr: "Error 401 Unauthorized: token expired",
+      pid: 403,
+      startedAt: new Date().toISOString(),
+    });
+
+    const result = await execute({
+      runId: "run-auth-failover",
+      agent: {
+        id: "agent-1",
+        companyId,
+        name: "Antigravity Worker",
+        adapterType: "antigravity_local",
+        adapterConfig: {},
+      },
+      runtime: {
+        sessionId: null,
+        sessionParams: null,
+        sessionDisplayId: null,
+        taskKey: null,
+      },
+      config: { command: "agy" },
+      context: {
+        paperclipWorkspace: {
+          cwd: "/home/user/workspace",
+          source: "project_primary",
+        },
+      },
+      onLog: async () => {},
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(2);
+    const updated = await readPoolState(companyId, poolBaseDir);
+    expect(updated.accounts.find((a) => a.id === "account-1")?.status).toBe("auth_required");
+    expect(updated.accounts.find((a) => a.id === "account-1")?.cooldownUntil).toBeNull();
+  });
+
+  it("uses the 5-minute default cooldown when HTTP 429 has no explicit reset time", async () => {
+    await writeCompanyState([makeAccount("account-1", 1)]);
+    const beforeMs = Date.now();
+    runAdapterExecutionTargetProcess.mockResolvedValueOnce({
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      stdout: "",
+      stderr: "HTTP 429 Too Many Requests",
+      pid: 404,
+      startedAt: new Date().toISOString(),
+    });
+
+    const result = await execute({
+      runId: "run-default-cooldown",
+      agent: {
+        id: "agent-1",
+        companyId,
+        name: "Antigravity Worker",
+        adapterType: "antigravity_local",
+        adapterConfig: {},
+      },
+      runtime: {
+        sessionId: null,
+        sessionParams: null,
+        sessionDisplayId: null,
+        taskKey: null,
+      },
+      config: { command: "agy" },
+      context: {
+        paperclipWorkspace: {
+          cwd: "/home/user/workspace",
+          source: "project_primary",
+        },
+      },
+      onLog: async () => {},
+    });
+
+    expect(result.errorCode).toBe("rate_limited");
+    const updated = await readPoolState(companyId, poolBaseDir);
+    const acc = updated.accounts.find((a) => a.id === "account-1");
+    expect(acc?.status).toBe("cooldown");
+    expect(acc?.cooldownUntil).toBeTruthy();
+    const untilMs = Date.parse(acc!.cooldownUntil!);
+    expect(untilMs).toBeGreaterThanOrEqual(beforeMs + DEFAULT_RATE_LIMIT_COOLDOWN_MS - 1_000);
+    expect(untilMs).toBeLessThanOrEqual(Date.now() + DEFAULT_RATE_LIMIT_COOLDOWN_MS + 5_000);
   });
 });

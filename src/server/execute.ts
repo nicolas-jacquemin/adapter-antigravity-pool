@@ -81,12 +81,54 @@ import {
   assertSafePoolId,
   selectAccountForRun,
   markAccountCooldown,
+  markAccountAuthRequired,
+  resolveDefaultRateLimitCooldownMs,
   type PoolAccount,
 } from "./pool-state.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ANTIGRAVITY_TERMINAL_RESULT_GRACE_MS = 1_000;
-const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 60 * 60 * 1000; // 1 hour default cooldown on 429
+
+function isAttemptFailure(attempt: {
+  proc: { exitCode: number | null };
+  parsed: { status: string | null };
+}): boolean {
+  return attempt.proc.exitCode !== 0 || attempt.parsed.status === "ERROR";
+}
+
+function extractAttemptFailureSignals(attempt: {
+  proc: { stdout: string; stderr: string };
+  parsed: {
+    status: string | null;
+    summary: string;
+    errorMessage: string | null;
+    resultEvent: Record<string, unknown> | null;
+  };
+}): { errorOutput: string; stderr: string } {
+  const errorParts: string[] = [];
+  if (attempt.parsed.errorMessage) {
+    errorParts.push(attempt.parsed.errorMessage);
+  }
+  if (attempt.parsed.status === "ERROR" && attempt.parsed.resultEvent) {
+    const rawError = attempt.parsed.resultEvent.error;
+    const rawMessage = attempt.parsed.resultEvent.message;
+    if (typeof rawError === "string" && rawError.trim()) errorParts.push(rawError);
+    if (typeof rawMessage === "string" && rawMessage.trim()) errorParts.push(rawMessage);
+  }
+  // Only fall back to raw stdout when the process produced no structured stream-json output.
+  if (
+    errorParts.length === 0 &&
+    attempt.parsed.status === null &&
+    !attempt.parsed.resultEvent &&
+    !attempt.parsed.summary
+  ) {
+    errorParts.push(attempt.proc.stdout);
+  }
+  return {
+    errorOutput: errorParts.join("\n"),
+    stderr: attempt.proc.stderr,
+  };
+}
 
 function hasNonEmptyEnvValue(env: Record<string, unknown>, key: string): boolean {
   const raw = env[key];
@@ -698,26 +740,36 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       currentCandidate.model,
     );
 
-    while (
-      !attempt.proc.timedOut &&
-      (isAntigravityRateLimited(attempt.proc.stdout, attempt.proc.stderr) ||
-        detectAntigravityAuthRequired(attempt.proc.stdout, attempt.proc.stderr))
-    ) {
-      const hitRateLimit = isAntigravityRateLimited(attempt.proc.stdout, attempt.proc.stderr);
-      const resetTimeStr = hitRateLimit
-        ? extractAntigravityResetTime(attempt.proc.stdout, attempt.proc.stderr)
+    const classifyAttemptFailure = (currentAttempt: typeof attempt) => {
+      if (currentAttempt.proc.timedOut || !isAttemptFailure(currentAttempt)) {
+        return { rateLimited: false, authRequired: false, resetTime: null as string | null };
+      }
+      const signals = extractAttemptFailureSignals(currentAttempt);
+      const rateLimited = isAntigravityRateLimited(signals.errorOutput, signals.stderr);
+      const authRequired = detectAntigravityAuthRequired(signals.errorOutput, signals.stderr);
+      const resetTime = rateLimited
+        ? extractAntigravityResetTime(signals.errorOutput, signals.stderr)
         : null;
-      const parsedResetMs = resetTimeStr ? Date.parse(resetTimeStr) : NaN;
-      const cooldownUntilMs =
-        Number.isFinite(parsedResetMs) && parsedResetMs > Date.now()
-          ? parsedResetMs
-          : Date.now() + DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+      return { rateLimited, authRequired, resetTime };
+    };
 
-      await markAccountCooldown(
-        companyId,
-        currentCandidate.accountKey,
-        new Date(cooldownUntilMs).toISOString(),
-      );
+    let failure = classifyAttemptFailure(attempt);
+    while (failure.rateLimited || failure.authRequired) {
+      if (failure.rateLimited) {
+        const parsedResetMs = failure.resetTime ? Date.parse(failure.resetTime) : NaN;
+        const cooldownUntilMs =
+          Number.isFinite(parsedResetMs) && parsedResetMs > Date.now()
+            ? parsedResetMs
+            : Date.now() + resolveDefaultRateLimitCooldownMs();
+
+        await markAccountCooldown(
+          companyId,
+          currentCandidate.accountKey,
+          new Date(cooldownUntilMs).toISOString(),
+        );
+      } else {
+        await markAccountAuthRequired(companyId, currentCandidate.accountKey);
+      }
 
       if (!autoRotateOnRateLimit || attemptedAccountIds.size >= poolSelection.state.accounts.length) {
         break;
@@ -744,11 +796,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         attempt.proc.exitCode === 0,
         currentCandidate.model,
       );
+      failure = classifyAttemptFailure(attempt);
     }
 
-    const rateLimited = isAntigravityRateLimited(attempt.proc.stdout, attempt.proc.stderr);
-    const authRequired = detectAntigravityAuthRequired(attempt.proc.stdout, attempt.proc.stderr);
-    const resetTime = rateLimited ? extractAntigravityResetTime(attempt.proc.stdout, attempt.proc.stderr) : null;
+    const rateLimited = failure.rateLimited;
+    const authRequired = failure.authRequired;
+    const resetTime = failure.resetTime;
     const errorMeta = resetTime ? { resetTime } : undefined;
     const resolvedSessionId = attempt.parsed.sessionId ?? (didRetryFresh ? null : initialResumeId);
     const resolvedSessionParams = resolvedSessionId
