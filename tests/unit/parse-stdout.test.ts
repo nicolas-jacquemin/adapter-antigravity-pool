@@ -8,6 +8,8 @@
 
 import { describe, expect, it } from "vitest";
 import { parseAntigravityStdoutLine } from "../../src/ui/parse-stdout.js";
+// @ts-expect-error -- standalone JS entrypoint shipped for Paperclip UI
+import { parseStdoutLine as parseUiParserLine } from "../../ui-parser.js";
 
 const ts = "2026-10-20T12:00:00.000Z";
 
@@ -222,5 +224,56 @@ describe("parseAntigravityStdoutLine", () => {
   it("returns empty array for empty or whitespace-only lines", () => {
     expect(parseAntigravityStdoutLine("   ", ts)).toEqual([]);
     expect(parseAntigravityStdoutLine("", ts)).toEqual([]);
+  });
+
+  it("renders pool and paperclip prefix lines as system entries", () => {
+    expect(parseAntigravityStdoutLine("[antigravity-pool] Failover to account-2", ts)).toEqual([
+      { kind: "system", ts, text: "[antigravity-pool] Failover to account-2" },
+    ]);
+    expect(parseAntigravityStdoutLine("[paperclip] Linked Antigravity skill: paperclip", ts)).toEqual([
+      { kind: "system", ts, text: "[paperclip] Linked Antigravity skill: paperclip" },
+    ]);
+  });
+
+  it("keeps standalone ui-parser.js in parity with parseAntigravityStdoutLine", () => {
+    const samples = [
+      JSON.stringify({ event: "init", conversation_id: "conv-1", init: { model: "gemini-4-hydrogen-medium" } }),
+      JSON.stringify({
+        event: "step_update",
+        step_update: { step_index: 1, state: "ACTIVE", step_type: "thinking", thinking_delta: "Checking..." },
+      }),
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 2,
+          state: "ACTIVE",
+          step_type: "tool",
+          tool_name: "paperclip_get_identity",
+          tool_info: { name: "paperclip_get_identity", parameters: {} },
+        },
+      }),
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 2,
+          state: "DONE",
+          step_type: "tool",
+          tool_name: "paperclip_get_identity",
+          tool_info: { name: "paperclip_get_identity", output: "{\"id\":\"agent-1\"}" },
+        },
+      }),
+      JSON.stringify({
+        event: "result",
+        result: { status: "SUCCESS", response: "Done", usage: { input_tokens: 10, output_tokens: 5 } },
+      }),
+      "[antigravity-pool] Selected account-1",
+      "error: something went wrong",
+      "plain stdout",
+      "   ",
+    ];
+
+    for (const sample of samples) {
+      expect(parseUiParserLine(sample, ts)).toEqual(parseAntigravityStdoutLine(sample, ts));
+    }
   });
 });

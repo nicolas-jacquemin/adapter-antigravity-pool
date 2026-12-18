@@ -68,6 +68,9 @@ export function parseAntigravityStdoutLine(line: string, ts: string): Transcript
 
   const parsed = asRecord(safeJsonParse(trimmedLine));
   if (!parsed) {
+    if (trimmedLine.startsWith("[antigravity-pool]") || trimmedLine.startsWith("[paperclip]")) {
+      return [{ kind: "system", ts, text: trimmedLine }];
+    }
     const lowerText = trimmedLine.toLowerCase();
     if (lowerText.startsWith("error:") || lowerText.startsWith("fatal:")) {
       return [{ kind: "stderr", ts, text: trimmedLine }];
