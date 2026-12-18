@@ -7,7 +7,13 @@
  */
 
 import { type ServerAdapterModule } from "@paperclipai/adapter-utils";
-import { execute, testEnvironment, discoverModels } from "./server/index.js";
+import {
+  execute,
+  testEnvironment,
+  discoverModels,
+  listAntigravitySkills,
+  syncAntigravitySkills,
+} from "./server/index.js";
 import {
   DEFAULT_ANTIGRAVITY_LOCAL_MODEL,
   DEFAULT_LEADERSHIP_ARGON_MODEL,
@@ -155,6 +161,8 @@ export function createServerAdapter(): ServerAdapterModule {
     type,
     execute,
     testEnvironment,
+    listSkills: listAntigravitySkills,
+    syncSkills: syncAntigravitySkills,
     models,
     listModels: () => discoverModels(models),
     supportsLocalAgentJwt: true,
