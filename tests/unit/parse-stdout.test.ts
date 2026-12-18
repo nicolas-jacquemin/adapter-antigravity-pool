@@ -6,10 +6,16 @@
  * @license MIT
  */
 
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { parseAntigravityStdoutLine } from "../../src/ui/parse-stdout.js";
 // @ts-expect-error -- standalone JS entrypoint shipped for Paperclip UI
 import { parseStdoutLine as parseUiParserLine } from "../../ui-parser.js";
+
+const require = createRequire(import.meta.url);
+const { parseStdoutLine: parseUiParserCjsLine } = require("../../ui-parser.cjs");
 
 const ts = "2026-10-20T12:00:00.000Z";
 
@@ -274,6 +280,26 @@ describe("parseAntigravityStdoutLine", () => {
 
     for (const sample of samples) {
       expect(parseUiParserLine(sample, ts)).toEqual(parseAntigravityStdoutLine(sample, ts));
+      expect(parseUiParserCjsLine(sample, ts)).toEqual(parseAntigravityStdoutLine(sample, ts));
+    }
+
+    // Verify Paperclip's sandboxed Web Worker evaluation (new Function with CJS exports)
+    const source = fs.readFileSync(path.resolve(process.cwd(), "ui-parser.cjs"), "utf8");
+    const exportsObj: Record<string, unknown> = {};
+    const moduleObj = { exports: exportsObj };
+    const factory = new Function(
+      "exports",
+      "module",
+      "self",
+      "globalThis",
+      `"use strict";\n{\n${source}\n}`,
+    );
+    factory(exportsObj, moduleObj, undefined, undefined);
+    const workerParser = (moduleObj.exports as { parseStdoutLine: (l: string, t: string) => unknown[] })
+      .parseStdoutLine;
+    expect(typeof workerParser).toBe("function");
+    for (const sample of samples) {
+      expect(workerParser(sample, ts)).toEqual(parseAntigravityStdoutLine(sample, ts));
     }
   });
 });

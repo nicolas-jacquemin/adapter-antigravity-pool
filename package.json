@@ -4,7 +4,7 @@
   "license": "MIT",
   "homepage": "https://github.com/weslleycapelari/adapter-antigravity-local",
   "scripts": {
-    "build": "tsc && node --input-type=module -e \"import fs from 'node:fs'; fs.copyFileSync('ui-parser.js', 'dist/ui-parser.js')\"",
+    "build": "tsc && node --input-type=module -e \"import fs from 'node:fs'; fs.copyFileSync('ui-parser.js', 'dist/ui-parser.js'); fs.copyFileSync('ui-parser.cjs', 'dist/ui-parser.cjs')\"",
     "clean": "rm -rf dist",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
@@ -16,6 +16,9 @@
     "type": "git",
     "url": "https://github.com/weslleycapelari/adapter-antigravity-local"
   },
+  "paperclip": {
+    "adapterUiParser": "1.0"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "exports": {
@@ -23,6 +26,7 @@
     "./server": "./dist/server/index.js",
     "./ui": "./dist/ui/index.js",
     "./cli": "./dist/cli/index.js",
+    "./ui-parser": "./dist/ui-parser.cjs",
     "./ui-parser.js": "./dist/ui-parser.js"
   },
   "publishConfig": {
@@ -44,6 +48,9 @@
         "types": "./dist/cli/index.d.ts",
         "import": "./dist/cli/index.js"
       },
+      "./ui-parser": {
+        "default": "./dist/ui-parser.cjs"
+      },
       "./ui-parser.js": {
         "import": "./dist/ui-parser.js"
       }
@@ -53,6 +60,7 @@
   },
   "files": [
     "dist",
+    "ui-parser.cjs",
     "ui-parser.js"
   ],
   "dependencies": {
