@@ -243,6 +243,116 @@ async function ensureAntigravitySkillsInjected(
   }
 }
 
+function createRuntimeProgressLog(
+  onLog: AdapterExecutionContext["onLog"],
+  onRuntimeProgress: AdapterExecutionContext["onRuntimeProgress"],
+): AdapterExecutionContext["onLog"] {
+  if (!onRuntimeProgress) return onLog;
+
+  let lineBuffer = "";
+  let lastKey = "";
+  let lastEmitMs = 0;
+
+  const emitProgress = async (
+    message: string,
+    currentToolName: string | null = null,
+    lastAssistantSnippet: string | null = null,
+  ) => {
+    const key = `${message}\0${currentToolName ?? ""}`;
+    const now = Date.now();
+    if (key === lastKey && now - lastEmitMs < 1_000) return;
+    lastKey = key;
+    lastEmitMs = now;
+    try {
+      await onRuntimeProgress({
+        phase: "adapter_startup",
+        message,
+        currentToolName,
+        lastAssistantSnippet,
+        lastEventAt: new Date(now),
+      });
+    } catch {
+      // Never fail execution due to runtime status reporting.
+    }
+  };
+
+  return async (stream, chunk) => {
+    await onLog(stream, chunk);
+    if (stream !== "stdout") return;
+
+    lineBuffer += chunk;
+    const lines = lineBuffer.split(/\r?\n/);
+    lineBuffer = lines.pop() ?? "";
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed.startsWith("{")) continue;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (!parsed || typeof parsed !== "object") continue;
+
+      const eventType = typeof parsed.event === "string" ? parsed.event.trim() : "";
+      if (eventType === "init") {
+        await emitProgress("Thinking...");
+        continue;
+      }
+      if (eventType !== "step_update") continue;
+      const step =
+        typeof parsed.step_update === "object" && parsed.step_update !== null
+          ? (parsed.step_update as Record<string, unknown>)
+          : null;
+      if (!step) continue;
+
+      const stepType = typeof step.step_type === "string" ? step.step_type.trim() : "";
+      const state = typeof step.state === "string" ? step.state.trim().toUpperCase() : "";
+      const toolInfo =
+        typeof step.tool_info === "object" && step.tool_info !== null
+          ? (step.tool_info as Record<string, unknown>)
+          : null;
+      const subagentInfo =
+        typeof step.subagent_info === "object" && step.subagent_info !== null
+          ? (step.subagent_info as Record<string, unknown>)
+          : null;
+
+      if (stepType === "thinking") {
+        await emitProgress("Thinking...");
+      } else if (
+        stepType === "tool" ||
+        stepType === "tool_call" ||
+        stepType === "tool_result" ||
+        toolInfo !== null ||
+        subagentInfo !== null
+      ) {
+        const toolName =
+          (typeof step.tool_name === "string" && step.tool_name) ||
+          (typeof toolInfo?.name === "string" && toolInfo.name) ||
+          (typeof step.tool === "string" && step.tool) ||
+          (typeof step.name === "string" && step.name) ||
+          (subagentInfo ? "invoke_subagent" : "tool");
+        if (state === "DONE" || state === "ERROR" || state === "FAILED" || stepType === "tool_result") {
+          await emitProgress("Thinking...");
+        } else {
+          await emitProgress(`Running ${toolName}`, toolName);
+        }
+      } else if (stepType === "agent_response") {
+        const text =
+          (typeof step.text_delta === "string" && step.text_delta) ||
+          (typeof step.text === "string" && step.text) ||
+          "";
+        if (text.trim()) {
+          await emitProgress("Responding...", null, text.trim().slice(0, 200));
+        } else if (typeof step.thinking_delta === "string" || typeof step.thinking === "string") {
+          await emitProgress("Thinking...");
+        }
+      }
+    }
+  };
+}
+
 /**
  * Core execution engine function for Google Antigravity local CLI integrations.
  * Supports streaming telemetries, account pooling, token checkpoints, tools, and error recoveries.
@@ -635,8 +745,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     }
 
     const consumeAccounting = createAntigravityStreamParser();
+    const progressLog = createRuntimeProgressLog(onLog, ctx.onRuntimeProgress);
     const accountingLog = createUsageCheckpointLog(
-      onLog,
+      progressLog,
       (ctx as { onUsage?: (checkpoint: unknown) => Promise<void> | void }).onUsage,
       (stdout) => {
       const parsed = consumeAccounting(stdout);
