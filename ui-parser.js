@@ -1,39 +1,274 @@
 /**
- * Paperclip UI stdout parser for antigravity_local (/adapters/antigravity_local/ui-parser.js)
- * Formats JSON stream lines and pool failover logs cleanly in the Paperclip UI.
+ * Paperclip UI stdout parser for antigravity_local (/adapters/antigravity_local/ui-parser.js).
+ * Self-contained ESM module translating Antigravity `stream-json` events and pool logs
+ * into Paperclip `TranscriptEntry[]` items for live run activity streaming.
  */
-export function parseStdoutLine(line) {
-  if (!line || typeof line !== "string") return null;
-  const trimmed = line.trim();
-  if (!trimmed) return null;
 
-  if (trimmed.startsWith("[antigravity-pool]")) {
-    return {
-      kind: "system",
-      text: trimmed,
-      ts: new Date().toISOString(),
-    };
-  }
-
+function safeJsonParse(text) {
   try {
-    const parsed = JSON.parse(trimmed);
-    if (parsed && typeof parsed === "object") {
-      return {
-        kind: parsed.type || "event",
-        text: parsed.message || parsed.content || parsed.text || trimmed,
-        raw: parsed,
-        ts: parsed.timestamp || new Date().toISOString(),
-      };
-    }
+    return JSON.parse(text);
   } catch {
-    // Plain text line
+    return null;
   }
-
-  return {
-    kind: "stdout",
-    text: line,
-    ts: new Date().toISOString(),
-  };
 }
 
+function asRecord(value) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  return value;
+}
+
+function asString(value, fallback = "") {
+  return typeof value === "string" ? value : fallback;
+}
+
+function asNumber(value, fallback = 0) {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function stringifyUnknown(value) {
+  if (typeof value === "string") return value;
+  if (value === null || value === undefined) return "";
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+/**
+ * Parses a single line of Antigravity CLI stdout into Paperclip UI TranscriptEntry items.
+ *
+ * @param {string} line
+ * @param {string} [ts]
+ * @returns {Array<Record<string, unknown>>}
+ */
+export function parseStdoutLine(line, ts = new Date().toISOString()) {
+  if (typeof line !== "string") return [];
+  const trimmedLine = line.trim();
+  if (!trimmedLine) return [];
+
+  const parsed = asRecord(safeJsonParse(trimmedLine));
+  if (!parsed) {
+    if (trimmedLine.startsWith("[antigravity-pool]") || trimmedLine.startsWith("[paperclip]")) {
+      return [{ kind: "system", ts, text: trimmedLine }];
+    }
+    const lowerText = trimmedLine.toLowerCase();
+    if (lowerText.startsWith("error:") || lowerText.startsWith("fatal:")) {
+      return [{ kind: "stderr", ts, text: trimmedLine }];
+    }
+    return [{ kind: "stdout", ts, text: line }];
+  }
+
+  const eventType = asString(parsed.event).trim();
+
+  if (eventType === "init") {
+    const sessionId = asString(parsed.conversation_id);
+    const initObj = asRecord(parsed.init);
+    const model = asString(initObj?.model, asString(parsed.model, "antigravity"));
+    return [{ kind: "init", ts, model, sessionId }];
+  }
+
+  if (eventType === "step_update") {
+    const step = asRecord(parsed.step_update);
+    if (!step) return [];
+
+    const stepType = asString(step.step_type).trim();
+    const state = asString(step.state).trim().toUpperCase();
+    const stepIndex =
+      typeof step.step_index === "number" && Number.isFinite(step.step_index)
+        ? step.step_index
+        : null;
+    const toolInfo = asRecord(step.tool_info);
+    const subagentInfo = asRecord(step.subagent_info);
+
+    if (stepType === "user_input") {
+      const text = asString(step.text).trim();
+      return text ? [{ kind: "user", ts, text }] : [];
+    }
+
+    if (stepType === "thinking") {
+      const rawDelta =
+        typeof step.thinking_delta === "string"
+          ? step.thinking_delta
+          : typeof step.text_delta === "string"
+            ? step.text_delta
+            : "";
+      if (rawDelta.length > 0) {
+        const cleaned = state === "DONE" ? rawDelta.replace(/\n$/, "") : rawDelta;
+        return cleaned.length > 0
+          ? [{ kind: "thinking", ts, text: cleaned, delta: true }]
+          : [];
+      }
+      const staticText = asString(step.thinking, asString(step.text)).trim();
+      return staticText ? [{ kind: "thinking", ts, text: staticText }] : [];
+    }
+
+    if (stepType === "agent_response") {
+      const entries = [];
+
+      const thinkingDelta = asString(step.thinking_delta);
+      if (thinkingDelta.length > 0) {
+        const cleanedThinking = state === "DONE" ? thinkingDelta.replace(/\n$/, "") : thinkingDelta;
+        if (cleanedThinking.length > 0) {
+          entries.push({ kind: "thinking", ts, text: cleanedThinking, delta: true });
+        }
+      } else {
+        const staticThinking = asString(step.thinking).trim();
+        if (staticThinking) {
+          entries.push({ kind: "thinking", ts, text: staticThinking });
+        }
+      }
+
+      const textDelta = asString(step.text_delta);
+      if (textDelta.length > 0) {
+        const cleanedText = state === "DONE" ? textDelta.replace(/\n$/, "") : textDelta;
+        if (cleanedText.length > 0) {
+          entries.push({ kind: "assistant", ts, text: cleanedText, delta: true });
+        }
+      } else {
+        const staticText = asString(step.text).trim();
+        if (staticText) {
+          entries.push({ kind: "assistant", ts, text: staticText });
+        }
+      }
+
+      const errorMessage = asString(step.error_message).trim();
+      if ((state === "ERROR" || state === "FAILED") && errorMessage) {
+        entries.push({ kind: "stderr", ts, text: errorMessage });
+      }
+
+      return entries;
+    }
+
+    if (
+      stepType === "tool" ||
+      stepType === "tool_call" ||
+      stepType === "tool_result" ||
+      toolInfo !== null ||
+      subagentInfo !== null
+    ) {
+      const toolName =
+        asString(step.tool_name) ||
+        asString(toolInfo?.name) ||
+        asString(step.tool) ||
+        asString(step.name) ||
+        (subagentInfo ? "invoke_subagent" : "tool");
+      const toolUseId =
+        asString(step.call_id) ||
+        asString(step.tool_use_id) ||
+        asString(step.toolUseId) ||
+        asString(step.id) ||
+        (stepIndex !== null ? `step_${stepIndex}` : `tool_${toolName}`);
+      const rawInput =
+        toolInfo?.parameters ??
+        step.input ??
+        step.arguments ??
+        step.parameters ??
+        (subagentInfo ?? {});
+
+      const isStart =
+        stepType === "tool_call" ||
+        (stepType !== "tool_result" &&
+          (state === "ACTIVE" ||
+            state === "RUNNING" ||
+            state === "PENDING" ||
+            (!state &&
+              toolInfo?.output === undefined &&
+              step.output === undefined &&
+              step.result === undefined)));
+
+      if (isStart) {
+        return [
+          {
+            kind: "tool_call",
+            ts,
+            name: toolName,
+            toolUseId,
+            input: rawInput,
+          },
+        ];
+      }
+
+      const rawOutput =
+        toolInfo?.output ??
+        toolInfo?.result ??
+        toolInfo?.error ??
+        step.output ??
+        step.result ??
+        step.error_message ??
+        step.error;
+      const isError =
+        step.is_error === true ||
+        state === "ERROR" ||
+        state === "FAILED" ||
+        Boolean(toolInfo?.error) ||
+        Boolean(step.error_message);
+      const content =
+        rawOutput !== undefined && rawOutput !== null
+          ? stringifyUnknown(rawOutput)
+          : subagentInfo
+            ? stringifyUnknown(subagentInfo)
+            : isError
+              ? `${toolName} failed`
+              : `${toolName} completed`;
+
+      return [
+        {
+          kind: "tool_result",
+          ts,
+          toolUseId,
+          toolName,
+          content,
+          isError,
+        },
+      ];
+    }
+
+    if (stepType === "system_message") {
+      const text = asString(step.text, asString(step.message, "")).trim();
+      return text ? [{ kind: "system", ts, text }] : [];
+    }
+
+    const errorMessage = asString(step.error_message).trim();
+    if ((state === "ERROR" || state === "FAILED") && errorMessage) {
+      return [{ kind: "stderr", ts, text: errorMessage }];
+    }
+
+    return [];
+  }
+
+  if (eventType === "result") {
+    const res = asRecord(parsed.result) ?? {};
+    const usage = asRecord(res.usage) ?? {};
+    const status = asString(res.status).toUpperCase();
+    const isError = status === "ERROR" || status === "FAILED";
+    const text = asString(res.response, asString(res.error, asString(res.message, ""))).trim();
+    const errorText = asString(res.error, asString(res.message, "")).trim();
+
+    return [
+      {
+        kind: "result",
+        ts,
+        text,
+        inputTokens: asNumber(usage.input_tokens),
+        outputTokens: asNumber(usage.output_tokens),
+        cachedTokens: asNumber(usage.cache_read_tokens),
+        costUsd: asNumber(res.cost_usd, asNumber(res.total_cost_usd, 0)),
+        subtype: status ? status.toLowerCase() : "result",
+        isError,
+        errors: isError ? [errorText || text || "Antigravity execution failed"] : [],
+      },
+    ];
+  }
+
+  if (eventType === "error") {
+    const errObj = asRecord(parsed.error);
+    const text = asString(errObj?.message, asString(parsed.message, "Error"));
+    return [{ kind: "stderr", ts, text }];
+  }
+
+  return [{ kind: "stdout", ts, text: line }];
+}
+
+export const parseAntigravityStdoutLine = parseStdoutLine;
 export default { parseStdoutLine };
