@@ -19,6 +19,7 @@ import {
   resolveLegacyPaperclipDesiredSkillNames,
 } from "@paperclipai/adapter-utils/server-utils";
 import { getAntigravityProfileHome, resolveRealHomeDir } from "./quota.js";
+import { getCompanyPoolStatePath, type PoolState } from "./pool-state.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -87,26 +88,11 @@ export async function listAntigravitySkills(ctx: AdapterSkillContext): Promise<A
   return buildSkillSnapshot(ctx.config);
 }
 
-/**
- * Synchronizes the filesystem target symlinks between Paperclip's repository and 
- * the local `~/.gemini/antigravity-cli/skills` directory. Establishes missing links and prunes obsolete ones.
- *
- * @param ctx - The adapter skills operation context.
- * @param desiredSkills - List of skill keys chosen by the orchestrator to sync.
- * @returns Refreshed skills snapshot representing the active post-sync state.
- */
-export async function syncAntigravitySkills(
-  ctx: AdapterSkillContext,
-  desiredSkills: string[],
-): Promise<AdapterSkillSnapshot> {
-  const availableEntries = await readPaperclipRuntimeSkillEntries(ctx.config, __moduleDir);
-  const desiredSet = new Set([
-    ...desiredSkills,
-    ...availableEntries
-      .filter((entry) => (entry as { required?: boolean }).required)
-      .map((entry) => entry.key),
-  ]);
-  const skillsHome = resolveAntigravitySkillsHome(ctx.config);
+async function syncSkillsIntoDir(
+  skillsHome: string,
+  availableEntries: Awaited<ReturnType<typeof readPaperclipRuntimeSkillEntries>>,
+  desiredSet: Set<string>,
+): Promise<void> {
   await fs.mkdir(skillsHome, { recursive: true });
   const installed = await readInstalledSkillTargets(skillsHome);
   const availableByRuntimeName = new Map(availableEntries.map((entry) => [entry.runtimeName, entry]));
@@ -131,6 +117,62 @@ export async function syncAntigravitySkills(
     if (desiredSet.has(available.key)) continue;
     if (installedEntry.targetPath !== available.source) continue;
     await fs.unlink(path.join(skillsHome, name)).catch(() => {});
+  }
+}
+
+async function resolvePoolSkillsHomes(
+  config: Record<string, unknown>,
+  companyId?: string,
+): Promise<string[]> {
+  if (!companyId || typeof companyId !== "string" || !companyId.trim()) return [];
+  const env =
+    typeof config.env === "object" && config.env !== null && !Array.isArray(config.env)
+      ? (config.env as Record<string, unknown>)
+      : {};
+  const hasExplicitHome = typeof env.HOME === "string" && env.HOME.trim().length > 0;
+  const hasExplicitProfile =
+    typeof config.accountProfile === "string" && config.accountProfile.trim().length > 0;
+  if (hasExplicitHome || hasExplicitProfile) return [];
+
+  try {
+    const raw = await fs.readFile(getCompanyPoolStatePath(companyId.trim()), "utf8");
+    const state = JSON.parse(raw) as Partial<PoolState>;
+    if (!Array.isArray(state.accounts)) return [];
+    return state.accounts
+      .map((acc) => (typeof acc?.homeDir === "string" && acc.homeDir.trim() ? acc.homeDir.trim() : null))
+      .filter((homeDir): homeDir is string => homeDir !== null)
+      .map((homeDir) => path.join(path.resolve(homeDir), ".gemini", "antigravity-cli", "skills"));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Synchronizes the filesystem target symlinks between Paperclip's repository and 
+ * the local `~/.gemini/antigravity-cli/skills` directory. Establishes missing links and prunes obsolete ones.
+ *
+ * @param ctx - The adapter skills operation context.
+ * @param desiredSkills - List of skill keys chosen by the orchestrator to sync.
+ * @returns Refreshed skills snapshot representing the active post-sync state.
+ */
+export async function syncAntigravitySkills(
+  ctx: AdapterSkillContext,
+  desiredSkills: string[],
+): Promise<AdapterSkillSnapshot> {
+  const availableEntries = await readPaperclipRuntimeSkillEntries(ctx.config, __moduleDir);
+  const desiredSet = new Set([
+    ...desiredSkills,
+    ...availableEntries
+      .filter((entry) => (entry as { required?: boolean }).required)
+      .map((entry) => entry.key),
+  ]);
+  const skillsHome = resolveAntigravitySkillsHome(ctx.config);
+  await syncSkillsIntoDir(skillsHome, availableEntries, desiredSet);
+
+  const poolHomes = await resolvePoolSkillsHomes(ctx.config, ctx.companyId);
+  for (const poolHome of poolHomes) {
+    if (path.resolve(poolHome) === path.resolve(skillsHome)) continue;
+    await syncSkillsIntoDir(poolHome, availableEntries, desiredSet).catch(() => {});
   }
 
   return buildSkillSnapshot(ctx.config);
