@@ -35,6 +35,57 @@ function stringifyUnknown(value) {
   }
 }
 
+function mapUpdateStepsToPlanActivity(rawInput, conversationId, ts) {
+  const inputRec = asRecord(rawInput);
+  const rawSteps = Array.isArray(inputRec?.steps) ? inputRec.steps : null;
+  if (!rawSteps || rawSteps.length === 0) return [];
+
+  const steps = [];
+  let completedCount = 0;
+  let hasFailed = false;
+
+  for (let idx = 0; idx < rawSteps.length; idx++) {
+    const rec = asRecord(rawSteps[idx]);
+    if (!rec) continue;
+    const title = asString(rec.title, asString(rec.body, asString(rec.label, ""))).trim();
+    if (!title) continue;
+    const rawStatus = asString(rec.status, "pending").trim().toLowerCase();
+    let status = "pending";
+    if (rawStatus === "done" || rawStatus === "completed" || rawStatus === "skipped") {
+      status = "completed";
+      completedCount += 1;
+    } else if (rawStatus === "in_progress" || rawStatus === "running" || rawStatus === "active") {
+      status = "in_progress";
+    } else if (rawStatus === "failed" || rawStatus === "error") {
+      status = "failed";
+      hasFailed = true;
+    }
+    steps.push({ stepId: `step-${idx}`, body: title, status });
+  }
+
+  if (steps.length === 0) return [];
+
+  const allCompleted = completedCount === steps.length;
+  const activityStatus = hasFailed ? "failed" : allCompleted ? "completed" : "running";
+  const planId = conversationId ? `antigravity-steps:${conversationId}` : "antigravity-steps";
+
+  return [
+    {
+      kind: "provider_activity",
+      ts,
+      family: "plan",
+      eventType: "plan.updated",
+      status: activityStatus,
+      title: "Plan",
+      summary: `${completedCount}/${steps.length} steps completed`,
+      payload: {
+        planId,
+        steps,
+      },
+    },
+  ];
+}
+
 /**
  * Parses a single line of Antigravity CLI stdout into Paperclip UI TranscriptEntry items.
  *
@@ -165,6 +216,11 @@ export function parseStdoutLine(line, ts = new Date().toISOString()) {
         step.arguments ??
         step.parameters ??
         (subagentInfo ?? {});
+
+      if (toolName === "update_steps") {
+        const convId = asString(step.conversation_id, asString(parsed.conversation_id, "")).trim();
+        return mapUpdateStepsToPlanActivity(rawInput, convId, ts);
+      }
 
       const isStart =
         stepType === "tool_call" ||

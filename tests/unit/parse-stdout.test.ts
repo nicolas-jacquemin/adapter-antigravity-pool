@@ -302,4 +302,51 @@ describe("parseAntigravityStdoutLine", () => {
       expect(workerParser(sample, ts)).toEqual(parseAntigravityStdoutLine(sample, ts));
     }
   });
+
+  it("maps update_steps tool calls to Paperclip provider_activity plan checklists", () => {
+    const line = JSON.stringify({
+      event: "step_update",
+      step_update: {
+        conversation_id: "conv-plan-1",
+        step_index: 5,
+        state: "ACTIVE",
+        step_type: "tool",
+        tool_name: "update_steps",
+        tool_info: {
+          name: "update_steps",
+          parameters: {
+            steps: [
+              { title: "Inspect kustomization", status: "done" },
+              { title: "Add npmrc", status: "in_progress" },
+              { title: "Verify in pod", status: "pending" },
+            ],
+          },
+        },
+      },
+    });
+
+    const expected = [
+      {
+        kind: "provider_activity",
+        ts,
+        family: "plan",
+        eventType: "plan.updated",
+        status: "running",
+        title: "Plan",
+        summary: "1/3 steps completed",
+        payload: {
+          planId: "antigravity-steps:conv-plan-1",
+          steps: [
+            { stepId: "step-0", body: "Inspect kustomization", status: "completed" },
+            { stepId: "step-1", body: "Add npmrc", status: "in_progress" },
+            { stepId: "step-2", body: "Verify in pod", status: "pending" },
+          ],
+        },
+      },
+    ];
+
+    expect(parseAntigravityStdoutLine(line, ts)).toEqual(expected);
+    expect(parseUiParserLine(line, ts)).toEqual(expected);
+    expect(parseUiParserCjsLine(line, ts)).toEqual(expected);
+  });
 });
