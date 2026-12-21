@@ -382,6 +382,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   const command = asString(config.command, "agy").trim() || "agy";
   const envConfig = parseObject(config.env);
+  const configuredModel = asString(config.model, "").trim();
   const model = resolveAntigravityModel(config.model, {
     ...(process.env as Record<string, unknown>),
     ...envConfig,
@@ -400,8 +401,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   )
     ? "leadership"
     : "worker";
+  const hasExplicitModel =
+    configuredModel.length > 0 &&
+    configuredModel.toLowerCase() !== "inherit" &&
+    configuredModel.toLowerCase() !== "auto";
   const executionModel =
-    routingMode === "leadership" && classifyAntigravityModelFamily(model) !== "argon"
+    !hasExplicitModel && routingMode === "leadership" && classifyAntigravityModelFamily(model) !== "argon"
       ? DEFAULT_LEADERSHIP_ARGON_MODEL
       : model;
   const poolSelection = await selectAccountForRun(
@@ -658,7 +663,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     if (resumeSessionId) {
       args.push("--conversation", resumeSessionId);
     }
-    if (effectiveModel && effectiveModel !== DEFAULT_ANTIGRAVITY_LOCAL_MODEL) {
+    if (
+      effectiveModel &&
+      effectiveModel !== DEFAULT_ANTIGRAVITY_LOCAL_MODEL &&
+      effectiveModel.toLowerCase() !== "inherit" &&
+      effectiveModel.toLowerCase() !== "auto"
+    ) {
       args.push("--model", effectiveModel);
     }
     if (effort) {
