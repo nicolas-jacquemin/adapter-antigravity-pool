@@ -54,7 +54,6 @@ import {
 } from "@paperclipai/adapter-utils/execution-target";
 import {
   DEFAULT_ANTIGRAVITY_LOCAL_MODEL,
-  DEFAULT_LEADERSHIP_ARGON_MODEL,
   resolveAntigravityModel,
 } from "../index.js";
 import {
@@ -69,7 +68,6 @@ import {
 import {
   recordAntigravityRunUsage,
   classifyAntigravityModelFamily,
-  isAgentLeadershipRole,
   readCompanyPoolRuntimeConfig,
   prepareAntigravityAccountProfileHome,
   type AntigravityExecutionCandidate,
@@ -382,7 +380,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   const command = asString(config.command, "agy").trim() || "agy";
   const envConfig = parseObject(config.env);
-  const configuredModel = asString(config.model, "").trim();
   const model = resolveAntigravityModel(config.model, {
     ...(process.env as Record<string, unknown>),
     ...envConfig,
@@ -394,21 +391,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const companyId = agent.companyId;
   assertSafePoolId(companyId, "companyId");
   const companyPoolConfig = await readCompanyPoolRuntimeConfig(companyId);
-  const routingMode: "leadership" | "worker" = isAgentLeadershipRole(
-    agent,
-    config,
-    companyPoolConfig?.managementRoles,
-  )
-    ? "leadership"
-    : "worker";
-  const hasExplicitModel =
-    configuredModel.length > 0 &&
-    configuredModel.toLowerCase() !== "inherit" &&
-    configuredModel.toLowerCase() !== "auto";
-  const executionModel =
-    !hasExplicitModel && routingMode === "leadership" && classifyAntigravityModelFamily(model) !== "argon"
-      ? DEFAULT_LEADERSHIP_ARGON_MODEL
-      : model;
+  const executionModel = model;
   const poolSelection = await selectAccountForRun(
     companyId,
     executionModel,
@@ -734,7 +717,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         commandNotes: [
           "Prompt is passed via agy -p with --output-format stream-json.",
           accountKey !== "default"
-            ? `Active Antigravity pool account: ${accountKey} (${routingMode === "leadership" ? "Liderança / Gemini 4 Argon" : "Worker"}, model: ${candidateModel}).`
+            ? `Active Antigravity pool account: ${accountKey} (model: ${candidateModel}).`
             : "",
           dangerouslySkipPermissions ? "Tool approval auto-granted via --dangerously-skip-permissions." : "",
           resumeSessionId ? `Resuming conversation ${resumeSessionId}.` : "Starting fresh conversation.",
