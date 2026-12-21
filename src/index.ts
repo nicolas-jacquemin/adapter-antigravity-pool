@@ -169,6 +169,7 @@ export function createServerAdapter(): ServerAdapterModule {
     syncSkills: syncAntigravitySkills,
     models,
     listModels: () => discoverModels(models),
+    refreshModels: () => discoverModels(models, undefined, undefined, { forceRefresh: true }),
     supportsLocalAgentJwt: true,
     supportsInstructionsBundle: true,
     instructionsPathKey: "instructionsFilePath",
