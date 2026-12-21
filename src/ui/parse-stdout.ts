@@ -54,6 +54,63 @@ function stringifyUnknown(value: unknown): string {
   }
 }
 
+function mapUpdateStepsToPlanActivity(
+  rawInput: unknown,
+  conversationId: string,
+  ts: string,
+): TranscriptEntry[] {
+  const inputRec = asRecord(rawInput);
+  const rawSteps = Array.isArray(inputRec?.steps) ? inputRec.steps : null;
+  if (!rawSteps || rawSteps.length === 0) return [];
+
+  const steps: Array<{ stepId: string; body: string; status: "pending" | "in_progress" | "completed" | "failed" }> = [];
+  let completedCount = 0;
+  let hasFailed = false;
+  let hasInProgress = false;
+
+  for (let idx = 0; idx < rawSteps.length; idx++) {
+    const rec = asRecord(rawSteps[idx]);
+    if (!rec) continue;
+    const title = asString(rec.title, asString(rec.body, asString(rec.label, ""))).trim();
+    if (!title) continue;
+    const rawStatus = asString(rec.status, "pending").trim().toLowerCase();
+    let status: "pending" | "in_progress" | "completed" | "failed" = "pending";
+    if (rawStatus === "done" || rawStatus === "completed" || rawStatus === "skipped") {
+      status = "completed";
+      completedCount += 1;
+    } else if (rawStatus === "in_progress" || rawStatus === "running" || rawStatus === "active") {
+      status = "in_progress";
+      hasInProgress = true;
+    } else if (rawStatus === "failed" || rawStatus === "error") {
+      status = "failed";
+      hasFailed = true;
+    }
+    steps.push({ stepId: `step-${idx}`, body: title, status });
+  }
+
+  if (steps.length === 0) return [];
+
+  const allCompleted = completedCount === steps.length;
+  const activityStatus = hasFailed ? "failed" : allCompleted ? "completed" : hasInProgress ? "running" : "running";
+  const planId = conversationId ? `antigravity-steps:${conversationId}` : "antigravity-steps";
+
+  return [
+    {
+      kind: "provider_activity",
+      ts,
+      family: "plan",
+      eventType: "plan.updated",
+      status: activityStatus,
+      title: "Plan",
+      summary: `${completedCount}/${steps.length} steps completed`,
+      payload: {
+        planId,
+        steps,
+      },
+    },
+  ];
+}
+
 /**
  * Parses a single line of stdout captured during Antigravity process executions.
  * Translates modern stream-json events into typed UI transcript entries (thinking, assistant, tools, results).
@@ -187,6 +244,11 @@ export function parseAntigravityStdoutLine(line: string, ts: string): Transcript
         step.arguments ??
         step.parameters ??
         (subagentInfo ?? {});
+
+      if (toolName === "update_steps") {
+        const convId = asString(step.conversation_id, asString(parsed.conversation_id, "")).trim();
+        return mapUpdateStepsToPlanActivity(rawInput, convId, ts);
+      }
 
       const isStart =
         stepType === "tool_call" ||
